@@ -1,0 +1,890 @@
+/**
+ * Policy-driven snapshot / reconciliation engine.
+ * Fetch never touches live DSH files. Apply is journaled and reversible.
+ */
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { SettingsDescriptor } from '@deepseek-ai/dsh-settings'
+import { SettingsConflictError } from '@deepseek-ai/dsh-settings'
+import type {} from '@deepseek-ai/dsh-settings'
+import {
+  DSH_COMPAT,
+  defaultConfig,
+  type ConflictDecision,
+  type DerivedRelation,
+  type DoctorReport,
+  type LogicalItem,
+  type OperationPhase,
+  type PlanItem,
+  type SettingsApplySpec,
+  type SyncConfig,
+  type SyncPlan,
+  type SyncState,
+  type SyncStatus,
+} from '../shared/types.ts'
+import { SyncError, messageOf } from '../shared/errors.ts'
+import { deepEqual } from '../shared/deep-equal.ts'
+import { sha256Text, shortId } from '../shared/hash.ts'
+import { encodeYaml } from '../shared/yaml.ts'
+import {
+  enumerateLogicalItems,
+  payloadJoin,
+  settingsRepoRel,
+  pathIsLocalOnly,
+} from './policy.ts'
+import { assertCleanScan, isPublicRemoteHint, rejectHttpsUserinfo, scanTargets } from './secret-scan.ts'
+import { classifyTriple } from './merge.ts'
+import {
+  captureNamespaces,
+  decodeSettingsDocument,
+  diffToOps,
+  encodeSettingsDocument,
+  hashDocument,
+  invertOps,
+  mergeNamespace,
+  stripProjection,
+  toSeamOps,
+  viewOf,
+  descriptorsByNs,
+} from './settings-projection.ts'
+import {
+  DIR_MODE,
+  deviceIdentity,
+  ensureSidecar,
+  joinHome,
+  listUserPresetIds,
+  resolveHome,
+  sidecarPaths,
+  type SidecarPaths,
+} from './paths.ts'
+import { ProcessLock } from './lock.ts'
+import { clearJournal, journalIncomplete, readJournal, writeJournal, type Journal } from './journal.ts'
+import { normalizeConfig, readConfig, writeConfig } from './config.ts'
+import { readState, writeState } from './state.ts'
+import * as git from './git.ts'
+import {
+  backupFile,
+  backupJoin,
+  hashLive,
+  hashOptional,
+  packageDepDelta,
+  previewPair,
+  readLiveText,
+  removeLive,
+  restoreBackup,
+  writeLiveAtomic,
+} from './files.ts'
+
+export interface SyncServiceOptions {
+  home?: string
+  ctx?: Context
+  dshVersion?: string
+}
+
+export class SyncService {
+  readonly paths: SidecarPaths
+  readonly lock: ProcessLock
+  readonly dshVersion: string
+  readonly device = deviceIdentity()
+  private listeners = new Set<(event: string, payload: unknown) => void>()
+  private phase: OperationPhase = 'IDLE'
+  private lastError?: string
+  private cachedPlan?: SyncPlan
+  private timer?: ReturnType<typeof setInterval>
+  private readonly ctx?: Context
+
+  constructor(options: SyncServiceOptions = {}) {
+    this.paths = sidecarPaths(options.home ?? resolveHome())
+    this.lock = new ProcessLock(this.paths.lock)
+    this.dshVersion = options.dshVersion ?? detectDshVersion()
+    this.ctx = options.ctx
+  }
+
+  on(listener: (event: string, payload: unknown) => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  private emit(event: string, payload: unknown): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event, payload)
+      } catch { /* isolation */ }
+    }
+  }
+
+  async start(): Promise<void> {
+    await ensureSidecar(this.paths)
+    const journal = await readJournal(this.paths.journal)
+    if (journalIncomplete(journal)) this.phase = 'RECOVERY_REQUIRED'
+    const config = await this.config()
+    if (config.periodicFetchMinutes > 0) {
+      const ms = config.periodicFetchMinutes * 60_000
+      this.timer = setInterval(() => {
+        void this.check().catch(() => undefined)
+      }, ms)
+      this.timer.unref?.()
+    }
+    if (config.autoApplySafeSettings && this.phase === 'IDLE') {
+      void this.autoApplySafe().catch(() => undefined)
+    }
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer)
+  }
+
+  async config(): Promise<SyncConfig> {
+    return readConfig(this.paths.config)
+  }
+
+  async state(): Promise<SyncState> {
+    return readState(this.paths.state, this.device, this.dshVersion)
+  }
+
+  async putConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
+    return this.lock.withLock(async () => {
+      this.assertIdleOrRecovery('configure')
+      const current = await this.config()
+      const next = normalizeConfig({ ...current, ...patch })
+      if (next.remoteUrl) rejectHttpsUserinfo(next.remoteUrl)
+      await writeConfig(this.paths.config, next)
+      this.emit('config', next)
+      return next
+    })
+  }
+
+  async status(): Promise<SyncStatus> {
+    const config = await this.config()
+    const state = await this.state()
+    const journal = await readJournal(this.paths.journal)
+    const plan = this.cachedPlan
+    const pendingSettings = plan?.items.filter((item) => item.kind === 'settings-namespace' && (item.relation === 'remote-only' || item.relation === 'mergeable')).length ?? 0
+    const pendingExecutable = plan?.items.filter((item) => item.fileClass !== 'safe-live' && (item.relation === 'remote-only' || item.relation === 'mergeable')).length ?? 0
+    const conflictCount = plan?.items.filter((item) => item.relation === 'conflict').length ?? 0
+    const restartRequired = plan?.items.some((item) => item.restartRequired) ?? false
+    const installRequired = plan?.items.some((item) => item.installRequired) ?? false
+    const relation = deriveRelation(config, state, plan, journalIncomplete(journal) || this.phase === 'RECOVERY_REQUIRED')
+    return {
+      configured: config.remoteUrl !== '',
+      writable: true,
+      phase: this.phase,
+      relation,
+      remoteUrl: config.remoteUrl,
+      branch: config.branch,
+      payloadRoot: config.payloadRoot,
+      baseCommit: state.baseCommit,
+      remoteCommit: state.lastRemoteCommit,
+      lastOperation: state.lastOperation,
+      device: state.device,
+      dshVersion: this.dshVersion,
+      versionSkew: plan?.versionSkew ?? false,
+      publicRemote: isPublicRemoteHint(config.remoteUrl),
+      publicRemoteWarningAck: config.publicRemoteWarningAck,
+      pendingExecutable,
+      pendingSettings,
+      conflictCount,
+      restartRequired,
+      installRequired,
+      recoveryRequired: journalIncomplete(journal) || this.phase === 'RECOVERY_REQUIRED',
+      selectedNamespaces: config.selectedNamespaces,
+      selectedProfiles: config.selectedProfiles,
+      includeHomePatch: config.includeHomePatch,
+      includeAgentPresets: config.includeAgentPresets,
+      autoApplySafeSettings: config.autoApplySafeSettings,
+      periodicFetchMinutes: config.periodicFetchMinutes,
+      trustedHosts: config.trustedHosts,
+      error: this.lastError,
+    }
+  }
+
+  async plan(): Promise<SyncPlan | undefined> {
+    return this.cachedPlan
+  }
+
+  async check(): Promise<SyncPlan> {
+    return this.lock.withLock(() => this.run('check', async () => this.buildPlan()))
+  }
+
+  async applySettings(): Promise<SyncPlan> {
+    return this.lock.withLock(() => this.run('apply-settings', async () => {
+      const plan = this.cachedPlan ?? await this.buildPlan()
+      if (plan.items.some((item) => item.relation === 'conflict')) {
+        throw new SyncError('conflict', 'resolve conflicts before applying settings')
+      }
+      await this.applySettingsPlan(plan)
+      const next = await this.buildPlan()
+      return next
+    }))
+  }
+
+  async approveExecutable(ids?: string[]): Promise<SyncPlan> {
+    return this.lock.withLock(() => this.run('approve-executable', async () => {
+      const plan = this.cachedPlan ?? await this.buildPlan()
+      if (plan.items.some((item) => item.relation === 'conflict')) {
+        throw new SyncError('conflict', 'resolve conflicts before applying executable configuration')
+      }
+      const selected = new Set(ids ?? plan.items.filter((item) => item.fileClass !== 'safe-live').map((item) => item.id))
+      await this.applyRawPlan(plan, selected)
+      return this.buildPlan()
+    }))
+  }
+
+  async push(): Promise<SyncPlan> {
+    return this.lock.withLock(() => this.run('push', async () => {
+      const config = await this.config()
+      if (!config.remoteUrl) throw new SyncError('unconfigured', 'set a Git remote before pushing')
+      const plan = await this.buildPlan()
+      if (plan.items.some((item) => item.relation === 'conflict')) {
+        throw new SyncError('conflict', 'resolve conflicts before pushing')
+      }
+      await this.commitAndPush(config, plan)
+      return this.buildPlan()
+    }))
+  }
+
+  async pull(): Promise<SyncPlan> {
+    return this.lock.withLock(() => this.run('pull', async () => {
+      const plan = await this.buildPlan()
+      if (plan.items.some((item) => item.kind === 'settings-namespace' && (item.relation === 'remote-only' || item.relation === 'mergeable'))) {
+        await this.applySettingsPlan(plan)
+      }
+      return this.buildPlan()
+    }))
+  }
+
+  async resolve(id: string, decision: ConflictDecision, path?: string[]): Promise<SyncPlan> {
+    return this.lock.withLock(() => this.run('resolve', async () => {
+      const plan = this.cachedPlan ?? await this.buildPlan()
+      const item = plan.items.find((entry) => entry.id === id)
+      if (!item) throw new SyncError('not-found', `unknown plan item ${id}`)
+      item.decision = decision
+      if (item.kind === 'settings-namespace' && item.namespace) {
+        // Recompute that namespace with the decision applied at the root or path.
+        const config = await this.config()
+        const descriptors = this.describe()
+        const byNs = descriptorsByNs(descriptors)
+        const view = viewOf(byNs.get(item.namespace), item.namespace)
+        const remoteDoc = decodeSettingsDocument(await this.readRepoFile(config, plan.remoteCommit, settingsRepoRel()))
+        const baseDoc = decodeSettingsDocument(await this.readRepoFile(config, plan.baseCommit, settingsRepoRel()))
+        const remoteUser = remoteDoc.namespaces[item.namespace]?.user
+        const baseUser = baseDoc.namespaces[item.namespace]?.user
+        const chosen = decision === 'take-remote' ? remoteUser : stripProjection(config, item.namespace, view.user, view.secrets)
+        if (path && path.length > 0) {
+          // path-level: merge then overwrite that path
+          const merged = mergeNamespace(config, item.namespace, baseUser, view.user, remoteUser, view.secrets)
+          const { setPath } = await import('./settings-projection.ts')
+          const value = setPath(merged.value, path, decision === 'take-remote' ? remoteUser : getAt(view.user, path))
+          item.relation = 'mergeable'
+          this.patchCachedSettings(plan, item.namespace, value, view)
+        } else {
+          item.relation = decision === 'take-remote' ? 'remote-only' : 'local-only'
+          this.patchCachedSettings(plan, item.namespace, chosen, view)
+        }
+      } else {
+        item.relation = decision === 'take-remote' ? 'remote-only' : 'local-only'
+      }
+      this.cachedPlan = { ...plan, items: [...plan.items] }
+      this.emit('plan', this.cachedPlan)
+      return this.cachedPlan
+    }))
+  }
+
+  async doctor(): Promise<DoctorReport> {
+    const issues: DoctorReport['issues'] = []
+    const config = await this.config()
+    const journal = await readJournal(this.paths.journal)
+    if (journalIncomplete(journal)) {
+      issues.push({ code: 'journal', message: `incomplete journal ${journal?.operationId} in ${journal?.status}`, severity: 'error' })
+    }
+    const lock = await this.lock.read()
+    if (lock) {
+      issues.push({ code: 'lock', message: `operation lock held by ${lock.host} pid ${lock.pid}`, severity: 'warn' })
+    }
+    if (config.remoteUrl) {
+      try {
+        rejectHttpsUserinfo(config.remoteUrl)
+      } catch (error) {
+        issues.push({ code: 'remote-userinfo', message: messageOf(error), severity: 'error' })
+      }
+      if (isPublicRemoteHint(config.remoteUrl) && !config.publicRemoteWarningAck) {
+        issues.push({ code: 'public-remote', message: 'remote looks public; history cannot un-publish a leaked secret', severity: 'warn' })
+      }
+    } else {
+      issues.push({ code: 'unconfigured', message: 'no Git remote configured', severity: 'info' })
+    }
+    if (await git.repoExists(this.paths.repo)) {
+      const ctx = await this.gitCtx()
+      if (await git.hasMergeHead(ctx)) {
+        issues.push({ code: 'merge-head', message: 'sidecar repo has MERGE_HEAD; doctor/recover must reset', severity: 'error' })
+      }
+      if (!(await git.isClean(ctx))) {
+        issues.push({ code: 'dirty', message: 'sidecar worktree is dirty', severity: 'error' })
+      }
+    }
+    if (this.cachedPlan?.versionSkew) {
+      issues.push({ code: 'version-skew', message: `remote payload produced by ${this.cachedPlan.remoteDshVersion ?? 'unknown'} (local ${this.dshVersion})`, severity: 'warn' })
+    }
+    return { ok: !issues.some((issue) => issue.severity === 'error'), issues }
+  }
+
+  async recover(): Promise<DoctorReport> {
+    return this.lock.withLock(async () => {
+      this.phase = 'RESTORING'
+      try {
+        const journal = await readJournal(this.paths.journal)
+        if (journal) await this.restoreJournal(journal)
+        if (await git.repoExists(this.paths.repo)) {
+          const ctx = await this.gitCtx()
+          if (await git.hasMergeHead(ctx) || !(await git.isClean(ctx))) {
+            const origin = await git.revParse(ctx, 'HEAD')
+            if (origin) await git.resetHard(ctx, origin)
+          }
+        }
+        this.phase = 'IDLE'
+        this.lastError = undefined
+        this.emit('status', await this.status())
+        return this.doctor()
+      } catch (error) {
+        this.phase = 'ERROR'
+        this.lastError = messageOf(error)
+        throw error
+      }
+    })
+  }
+
+  async diffText(): Promise<string> {
+    const plan = this.cachedPlan ?? await this.check()
+    const lines: string[] = []
+    for (const item of plan.items) {
+      if (item.relation === 'converged') continue
+      lines.push(`## ${item.id} (${item.relation})`)
+      if (item.preview) {
+        lines.push(`--- ${item.preview.path}`)
+        lines.push(item.preview.oldText ?? '(absent)')
+        lines.push('+++')
+        lines.push(item.preview.newText)
+      }
+      lines.push('')
+    }
+    return lines.join('\n')
+  }
+
+  private async autoApplySafe(): Promise<void> {
+    const plan = await this.check()
+    const onlySafe = plan.items.every((item) =>
+      item.relation === 'converged'
+      || item.relation === 'local-only'
+      || (item.kind === 'settings-namespace' && (item.relation === 'remote-only' || item.relation === 'mergeable')))
+    if (!onlySafe || plan.items.every((item) => item.relation === 'converged' || item.relation === 'local-only')) return
+    await this.applySettings()
+  }
+
+  private async run<T>(name: string, fn: () => Promise<T>): Promise<T> {
+    this.assertIdleOrRecovery(name)
+    const id = shortId(`${name}:${Date.now()}:${Math.random()}`)
+    const startedAt = new Date().toISOString()
+    this.phase = 'CAPTURING'
+    this.lastError = undefined
+    this.emit('phase', this.phase)
+    try {
+      const result = await fn()
+      this.phase = 'IDLE'
+      const state = await this.state()
+      state.lastOperation = { id, name, phase: 'IDLE', startedAt, finishedAt: new Date().toISOString() }
+      await writeState(this.paths.state, state)
+      this.emit('status', await this.status())
+      return result
+    } catch (error) {
+      this.phase = error instanceof SyncError && error.code === 'recovery' ? 'RECOVERY_REQUIRED' : 'ERROR'
+      this.lastError = messageOf(error)
+      const state = await this.state()
+      state.lastOperation = {
+        id,
+        name,
+        phase: this.phase,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        error: this.lastError,
+      }
+      await writeState(this.paths.state, state)
+      this.emit('status', await this.status())
+      throw error
+    }
+  }
+
+  private assertIdleOrRecovery(op: string): void {
+    if (this.phase === 'RECOVERY_REQUIRED' && op !== 'recover' && op !== 'doctor' && op !== 'configure') {
+      throw new SyncError('recovery', 'an interrupted apply must be recovered before another sync operation')
+    }
+    if (this.phase !== 'IDLE' && this.phase !== 'RECOVERY_REQUIRED' && this.phase !== 'ERROR' && this.phase !== 'CONFLICT' && this.phase !== 'REFUSED') {
+      throw new SyncError('refused', `cannot ${op} while phase is ${this.phase}`)
+    }
+  }
+
+  private describe(): SettingsDescriptor[] {
+    const settings = this.ctx?.settings
+    if (!settings) return []
+    return settings.describe({ redactSecrets: true })
+  }
+
+  private async items(config: SyncConfig): Promise<LogicalItem[]> {
+    const presets = await listUserPresetIds(this.paths.home)
+    const registered = new Set(this.describe().map((item) => String(item.ns)))
+    return enumerateLogicalItems({
+      config,
+      home: this.paths.home,
+      joinHome: (...parts) => joinHome(this.paths.home, ...parts),
+      userPresetIds: presets,
+      registeredNamespaces: registered,
+    })
+  }
+
+  private async gitCtx(): Promise<git.GitContext> {
+    return {
+      repo: this.paths.repo,
+      hooksEmpty: this.paths.hooksEmpty,
+      identityName: `dsh-sync@${this.device.hostname}`,
+      identityEmail: `dsh-sync@${this.device.hostname}.invalid`,
+    }
+  }
+
+  private async ensureRepo(config: SyncConfig): Promise<git.GitContext> {
+    await ensureSidecar(this.paths)
+    const ctx = await this.gitCtx()
+    if (!(await git.repoExists(this.paths.repo))) {
+      if (config.remoteUrl) await git.clone(ctx, config.remoteUrl, config.branch)
+      else await git.configureRepo(ctx)
+    }
+    if (await git.hasMergeHead(ctx)) {
+      throw new SyncError('refused', 'sidecar repo has MERGE_HEAD; run /sync recover')
+    }
+    if (!(await git.isClean(ctx))) {
+      throw new SyncError('refused', 'sidecar repo is dirty; run /sync recover')
+    }
+    if (config.remoteUrl) await git.ensureOrigin(ctx, config.remoteUrl, config.branch)
+    return ctx
+  }
+
+  private async buildPlan(): Promise<SyncPlan> {
+    const journal = await readJournal(this.paths.journal)
+    if (journalIncomplete(journal)) {
+      this.phase = 'RECOVERY_REQUIRED'
+      throw new SyncError('recovery', 'incomplete journal; run /sync recover')
+    }
+    this.phase = 'CAPTURING'
+    const config = await this.config()
+    const state = await this.state()
+    const items = await this.items(config)
+    const descriptors = this.describe()
+    const capture = captureNamespaces(config, descriptors)
+    const localSettingsText = encodeSettingsDocument(capture.document.namespaces, this.dshVersion)
+    const settingsHash = hashDocument(capture.document)
+
+    this.phase = 'SCANNING'
+    const scan: Array<{ path: string; text: string }> = [{ path: settingsRepoRel(), text: localSettingsText }]
+    const localFiles = new Map<string, string | undefined>()
+    for (const item of items) {
+      if (item.kind !== 'raw-file' || !item.liveAbs) continue
+      const text = await readLiveText(item.liveAbs)
+      localFiles.set(item.id, text)
+      if (text !== undefined) scan.push({ path: item.repoRel, text })
+    }
+    assertCleanScan(scan)
+
+    this.phase = 'FETCHING'
+    let remoteCommit: string | null = null
+    const ctx = await this.ensureRepo(config)
+    if (config.remoteUrl) {
+      await git.fetchBranch(ctx, config.remoteUrl, config.branch)
+      remoteCommit = await git.revParse(ctx, `refs/remotes/origin/${config.branch}`)
+    } else {
+      remoteCommit = await git.currentHead(ctx)
+    }
+
+    this.phase = 'PLANNING'
+    const remoteSettings = decodeSettingsDocument(await this.readRepoFile(config, remoteCommit, settingsRepoRel()))
+    const baseSettings = decodeSettingsDocument(await this.readRepoFile(config, state.baseCommit, settingsRepoRel()))
+    const planItems: PlanItem[] = []
+    const settingsSpecs: SettingsApplySpec[] = []
+    const warnings: string[] = [...capture.pending.map((ns) => `namespace ${ns} is not registered on this DSH; kept pending`)]
+    const versionSkew = Boolean(remoteSettings.dshVersion && remoteSettings.dshVersion !== this.dshVersion)
+    if (versionSkew) warnings.push(`remote payload dshVersion ${remoteSettings.dshVersion} differs from local ${this.dshVersion}`)
+
+    const byNs = descriptorsByNs(descriptors)
+    const seenSettings = new Set<string>()
+    for (const item of items) {
+      if (item.kind === 'settings-namespace' && item.namespace) {
+        if (seenSettings.has(item.namespace)) continue
+        seenSettings.add(item.namespace)
+        const view = viewOf(byNs.get(item.namespace), item.namespace)
+        if (!view.registered) {
+          planItems.push({
+            id: item.id,
+            kind: item.kind,
+            fileClass: item.fileClass,
+            relation: 'conflict',
+            repoRel: item.repoRel,
+            namespace: item.namespace,
+            applies: view.applies,
+          })
+          continue
+        }
+        const localUser = stripProjection(config, item.namespace, view.user, view.secrets)
+        const remoteUser = remoteSettings.namespaces[item.namespace]?.user
+        const baseUser = baseSettings.namespaces[item.namespace]?.user
+        const merged = mergeNamespace(config, item.namespace, baseUser, view.user, remoteUser, view.secrets)
+        const ops = diffToOps(localUser, merged.value, view.secrets, (path) => pathIsLocalOnly(config, item.namespace!, path))
+        if (ops.length > 0 && (merged.relation === 'remote-only' || merged.relation === 'mergeable')) {
+          settingsSpecs.push({
+            ns: item.namespace,
+            expectedRevision: view.revision,
+            applies: view.applies,
+            ops,
+          })
+        }
+        planItems.push({
+          id: item.id,
+          kind: item.kind,
+          fileClass: item.fileClass,
+          relation: merged.relation,
+          repoRel: item.repoRel,
+          namespace: item.namespace,
+          applies: view.applies,
+          hashLocal: hashOptional(JSON.stringify(localUser ?? null)),
+          hashRemote: hashOptional(JSON.stringify(remoteUser ?? null)),
+          hashBase: hashOptional(JSON.stringify(baseUser ?? null)),
+          preview: previewPair(item.namespace, encodeYaml(localUser ?? null), encodeYaml(merged.value ?? null)),
+        })
+        continue
+      }
+
+      const localText = item.liveAbs ? localFiles.get(item.id) : undefined
+      const remoteText = await this.readRepoFile(config, remoteCommit, item.repoRel)
+      const baseText = await this.readRepoFile(config, state.baseCommit, item.repoRel)
+      const relation = classifyTriple(baseText, localText, remoteText)
+      const delta = item.repoRel.endsWith('package.json') ? packageDepDelta(localText, remoteText) : { install: false, restart: item.fileClass === 'restart' && relation === 'remote-only' }
+      planItems.push({
+        id: item.id,
+        kind: item.kind,
+        fileClass: item.fileClass,
+        relation,
+        repoRel: item.repoRel,
+        liveAbs: item.liveAbs,
+        hashLocal: hashOptional(localText),
+        hashRemote: hashOptional(remoteText),
+        hashBase: hashOptional(baseText),
+        hashLiveAtPlan: item.liveAbs ? await hashLive(item.liveAbs) : undefined,
+        restartRequired: delta.restart && (relation === 'remote-only' || relation === 'mergeable' || relation === 'conflict'),
+        installRequired: delta.install && (relation === 'remote-only' || relation === 'mergeable' || relation === 'conflict'),
+        preview: previewPair(item.repoRel, localText, remoteText),
+      })
+    }
+
+    const plan: SyncPlan = {
+      id: shortId(`${remoteCommit ?? 'none'}:${settingsHash}:${Date.now()}`),
+      createdAt: new Date().toISOString(),
+      baseCommit: state.baseCommit,
+      remoteCommit,
+      localCaptureHash: settingsHash,
+      dshVersion: this.dshVersion,
+      remoteDshVersion: remoteSettings.dshVersion,
+      items: planItems,
+      settings: settingsSpecs,
+      warnings,
+      versionSkew,
+    }
+    this.cachedPlan = plan
+    state.lastRemoteCommit = remoteCommit
+    state.lastLocalCaptureHash = settingsHash
+    state.pendingPlanId = plan.id
+    await writeState(this.paths.state, state)
+    await writePrivateJson(join(this.paths.staging, 'plan.json'), plan)
+    this.emit('plan', plan)
+    if (plan.items.some((item) => item.relation === 'conflict')) this.phase = 'CONFLICT'
+    else if (plan.items.some((item) => item.fileClass === 'executable' && item.relation === 'remote-only')) this.phase = 'AWAITING_CONFIRMATION'
+    else this.phase = 'IDLE'
+    return plan
+  }
+
+  private async readRepoFile(config: SyncConfig, rev: string | null, repoRel: string): Promise<string | undefined> {
+    if (!rev) return undefined
+    const ctx = await this.gitCtx()
+    return git.showFile(ctx, rev, payloadJoin(config.payloadRoot, repoRel))
+  }
+
+  private patchCachedSettings(plan: SyncPlan, ns: string, desired: unknown, view: ReturnType<typeof viewOf>): void {
+    const configPromise = this.config()
+    void configPromise
+    const ops = diffToOps(
+      stripProjection({ localOnlyPaths: {} } as SyncConfig, ns, view.user, view.secrets),
+      desired,
+      view.secrets,
+      () => false,
+    )
+    plan.settings = plan.settings.filter((spec) => spec.ns !== ns)
+    if (ops.length > 0) {
+      plan.settings.push({ ns, expectedRevision: view.revision, applies: view.applies, ops })
+    }
+  }
+
+  private async applySettingsPlan(plan: SyncPlan): Promise<void> {
+    if (!this.ctx?.settings) throw new SyncError('refused', 'settings seam is not available in this process')
+    this.phase = 'APPLYING_SETTINGS'
+    const descriptors = this.describe()
+    const byNs = descriptorsByNs(descriptors)
+    const journal: Journal = {
+      schemaVersion: 1,
+      operationId: plan.id,
+      op: 'apply-settings',
+      startedAt: new Date().toISOString(),
+      device: this.device.id,
+      status: 'APPLYING',
+      files: [],
+      settings: [],
+    }
+    for (const spec of plan.settings) {
+      const view = viewOf(byNs.get(spec.ns), spec.ns)
+      if (!view.registered) {
+        throw new SyncError('validation', `cannot apply unregistered namespace ${spec.ns}`)
+      }
+      if (view.revision !== spec.expectedRevision) {
+        throw new SyncError('settings-conflict', `namespace ${spec.ns} moved (expected revision ${spec.expectedRevision}, actual ${view.revision})`)
+      }
+      journal.settings.push({
+        ns: spec.ns,
+        expectedRevision: spec.expectedRevision,
+        ops: spec.ops,
+        compensation: invertOps(view.user, spec.ops),
+      })
+    }
+    await writeJournal(this.paths.journal, journal)
+    const applied: Array<{ ns: string; compensation: typeof journal.settings[0]['compensation']; revision: number }> = []
+    try {
+      for (const spec of journal.settings) {
+        const live = this.describe().find((item) => String(item.ns) === spec.ns)
+        if (!live) throw new SyncError('validation', `namespace ${spec.ns} disappeared`)
+        if (live.revision !== spec.expectedRevision) {
+          throw new SyncError('settings-conflict', `namespace ${spec.ns} changed before apply`)
+        }
+        try {
+          await this.ctx.settings.mutate(live.ns, toSeamOps(spec.ops), spec.expectedRevision)
+        } catch (error) {
+          if (error instanceof SettingsConflictError) {
+            throw new SyncError('settings-conflict', `namespace ${spec.ns} conflict (expected ${error.expected}, actual ${error.actual}); partial apply stopped`)
+          }
+          throw error
+        }
+        applied.push({ ns: spec.ns, compensation: spec.compensation, revision: spec.expectedRevision + 1 })
+      }
+      journal.status = 'VERIFYING'
+      await writeJournal(this.paths.journal, journal)
+      const state = await this.state()
+      state.baseCommit = plan.remoteCommit
+      state.lastAppliedPlanId = plan.id
+      await writeState(this.paths.state, state)
+      journal.status = 'DONE'
+      await writeJournal(this.paths.journal, journal)
+      await clearJournal(this.paths.journal)
+    } catch (error) {
+      journal.status = 'RESTORING'
+      await writeJournal(this.paths.journal, journal)
+      for (const entry of applied.reverse()) {
+        const live = this.describe().find((item) => String(item.ns) === entry.ns)
+        if (!live) continue
+        try {
+          await this.ctx.settings.mutate(live.ns, toSeamOps(entry.compensation), live.revision)
+        } catch (compensateError) {
+          throw new SyncError(
+            'recovery',
+            `settings apply failed (${messageOf(error)}) and compensation for ${entry.ns} is unsafe: ${messageOf(compensateError)}`,
+          )
+        }
+      }
+      await clearJournal(this.paths.journal)
+      throw error
+    }
+  }
+
+  private async applyRawPlan(plan: SyncPlan, selected: Set<string>): Promise<void> {
+    this.phase = 'APPLYING_EXECUTABLE'
+    const config = await this.config()
+    const targets = plan.items.filter((item) => item.kind === 'raw-file' && selected.has(item.id) && item.relation !== 'converged' && item.relation !== 'local-only')
+    const journal: Journal = {
+      schemaVersion: 1,
+      operationId: `${plan.id}-exec`,
+      op: 'apply-executable',
+      startedAt: new Date().toISOString(),
+      device: this.device.id,
+      status: 'APPLYING',
+      files: [],
+      settings: [],
+    }
+    for (const item of targets) {
+      if (!item.liveAbs) continue
+      const liveHash = await hashLive(item.liveAbs)
+      if (item.hashLiveAtPlan !== undefined && liveHash !== item.hashLiveAtPlan) {
+        throw new SyncError('drift', `${item.id} changed on disk since the plan was made`)
+      }
+      const backupPath = backupJoin(this.paths.backups, journal.operationId, item.id)
+      const existed = await backupFile(item.liveAbs, backupPath)
+      journal.files.push({
+        logicalId: item.id,
+        livePath: item.liveAbs,
+        backupPath,
+        hashBefore: liveHash ?? null,
+        existed,
+      })
+    }
+    await writeJournal(this.paths.journal, journal)
+    try {
+      for (const file of journal.files) {
+        const item = targets.find((entry) => entry.id === file.logicalId)
+        if (!item) continue
+        const remoteText = await this.readRepoFile(config, plan.remoteCommit, item.repoRel)
+        if (remoteText === undefined) await removeLive(file.livePath, this.paths.home)
+        else await writeLiveAtomic(file.livePath, remoteText, this.paths.home)
+        file.hashAfter = await hashLive(file.livePath)
+      }
+      journal.status = 'VERIFYING'
+      await writeJournal(this.paths.journal, journal)
+      for (const file of journal.files) {
+        const item = targets.find((entry) => entry.id === file.logicalId)
+        const expected = item ? hashOptional(await this.readRepoFile(config, plan.remoteCommit, item.repoRel)) : undefined
+        if ((file.hashAfter ?? undefined) !== expected) {
+          throw new SyncError('validation', `verify failed for ${file.logicalId}`)
+        }
+      }
+      journal.status = 'DONE'
+      await writeJournal(this.paths.journal, journal)
+      await clearJournal(this.paths.journal)
+    } catch (error) {
+      journal.status = 'RESTORING'
+      await writeJournal(this.paths.journal, journal)
+      await this.restoreJournal(journal)
+      throw error
+    }
+  }
+
+  private async restoreJournal(journal: Journal): Promise<void> {
+    for (const file of [...journal.files].reverse()) {
+      await restoreBackup(file.backupPath, file.livePath, file.existed, this.paths.home)
+    }
+    journal.status = 'DONE'
+    await writeJournal(this.paths.journal, journal)
+    await clearJournal(this.paths.journal)
+  }
+
+  private async commitAndPush(config: SyncConfig, plan: SyncPlan): Promise<void> {
+    this.phase = 'COMMITTING'
+    const ctx = await this.ensureRepo(config)
+    if (config.remoteUrl) {
+      await git.fetchBranch(ctx, config.remoteUrl, config.branch)
+      const origin = await git.revParse(ctx, `refs/remotes/origin/${config.branch}`)
+      if (origin && origin !== plan.remoteCommit) {
+        throw new SyncError('conflict', 'remote advanced between plan and push; fetch and recompute')
+      }
+      if (origin) {
+        await git.checkoutBranch(ctx, config.branch)
+        await git.resetHard(ctx, origin)
+      }
+    }
+    const capture = captureNamespaces(config, this.describe())
+    const settingsText = encodeSettingsDocument(capture.document.namespaces, this.dshVersion)
+    const inventory = await this.items(config)
+    const written: string[] = []
+    const scan = [{ path: settingsRepoRel(), text: settingsText }]
+    const settingsPath = join(this.paths.repo, payloadJoin(config.payloadRoot, settingsRepoRel()))
+    await mkdir(join(settingsPath, '..'), { recursive: true, mode: DIR_MODE })
+    await writeFile(settingsPath, settingsText, { mode: 0o600 })
+    written.push(payloadJoin(config.payloadRoot, settingsRepoRel()))
+    for (const item of inventory) {
+      if (item.kind !== 'raw-file' || !item.liveAbs) continue
+      const text = await readLiveText(item.liveAbs)
+      const dest = join(this.paths.repo, payloadJoin(config.payloadRoot, item.repoRel))
+      if (text === undefined) {
+        await rm(dest, { force: true })
+        continue
+      }
+      await mkdir(join(dest, '..'), { recursive: true, mode: DIR_MODE })
+      await writeFile(dest, text, { mode: 0o600 })
+      written.push(payloadJoin(config.payloadRoot, item.repoRel))
+      scan.push({ path: item.repoRel, text })
+    }
+    assertCleanScan(scan)
+    const findings = scanTargets(scan)
+    if (findings.length) throw new SyncError('secret', findings.map((f) => `${f.path} (${f.rule})`).join(', '))
+    await writeManifest(this.paths.repo, config.payloadRoot)
+    written.push('.dsh-sync-manifest.yml')
+    written.push('.gitattributes')
+    written.push('.gitignore')
+    await git.addPaths(ctx, written)
+    const message = [
+      `dsh-sync: capture from ${this.device.hostname}`,
+      '',
+      `device: ${this.device.id}`,
+      `dsh: ${this.dshVersion}`,
+    ].join('\n')
+    const head = await git.commit(ctx, message)
+    if (config.remoteUrl) {
+      this.phase = 'PUSHING'
+      await git.pushFfOnly(ctx, config.remoteUrl, config.branch)
+    }
+    const state = await this.state()
+    state.baseCommit = head
+    state.lastRemoteCommit = head
+    await writeState(this.paths.state, state)
+  }
+}
+
+function deriveRelation(
+  config: SyncConfig,
+  _state: SyncState,
+  plan: SyncPlan | undefined,
+  recovery: boolean,
+): DerivedRelation {
+  if (recovery) return 'CONFLICTED'
+  if (!config.remoteUrl) return 'UNCONFIGURED'
+  if (!plan) return 'UNCONFIGURED'
+  if (plan.items.some((item) => item.relation === 'conflict')) return 'CONFLICTED'
+  if (plan.items.some((item) => item.installRequired)) return 'INSTALL_REQUIRED'
+  if (plan.items.some((item) => item.restartRequired)) return 'RESTART_REQUIRED'
+  if (plan.items.some((item) => item.fileClass === 'executable' && (item.relation === 'remote-only' || item.relation === 'mergeable'))) {
+    return 'PENDING_EXECUTABLE_APPROVAL'
+  }
+  const remote = plan.items.some((item) => item.relation === 'remote-only' || item.relation === 'mergeable')
+  const local = plan.items.some((item) => item.relation === 'local-only')
+  if (remote && local) return 'DIVERGED_MERGEABLE'
+  if (remote) return 'REMOTE_AHEAD'
+  if (local) return 'LOCAL_AHEAD'
+  return 'UP_TO_DATE'
+}
+
+function detectDshVersion(): string {
+  return process.env.DSH_VERSION ?? DSH_COMPAT
+}
+
+function getAt(value: unknown, path: readonly string[]): unknown {
+  let current = value
+  for (const key of path) {
+    if (typeof current !== 'object' || current === null) return undefined
+    current = (current as Record<string, unknown>)[key]
+  }
+  return current
+}
+
+async function writePrivateJson(path: string, value: unknown): Promise<void> {
+  const { writeFileAtomic } = await import('@deepseek-ai/dsh-atomic-write')
+  await writeFileAtomic(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 })
+}
+
+async function writeManifest(repo: string, payloadRoot: SyncConfig['payloadRoot']): Promise<void> {
+  const text = encodeYaml({
+    schemaVersion: 1,
+    kind: 'dsh-sync',
+    payloadRoot,
+    dshVersion: DSH_COMPAT,
+  })
+  await writeFile(join(repo, '.dsh-sync-manifest.yml'), text, { mode: 0o600 })
+}

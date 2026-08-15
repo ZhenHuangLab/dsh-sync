@@ -1,0 +1,8 @@
+# @zhenhuanglab/dsh-sync bundle patch
+#
+# `dsh plugin --profile web add @zhenhuanglab/dsh-sync` appends this package
+# to dsh.profile.bundles. The profile composer then inserts the Host row.
+# The client half is discovered through package.json `dsh.client` + exports["./client"].
+- insert:
+    - id: dsh-sync
+      name: '@zhenhuanglab/dsh-sync'

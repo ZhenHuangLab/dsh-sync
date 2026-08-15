@@ -1,0 +1,10 @@
+node_modules/
+coverage/
+*.tsbuildinfo
+.DS_Store
+*.swp
+.env
+.env.*
+!.env.example
+tmp/
+.vitest/
