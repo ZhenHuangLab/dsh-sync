@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { type ConflictDecision, type DoctorReport, type SyncConfig, type SyncPlan, type SyncState, type SyncStatus } from '../shared/types.ts';
+import { type ApplySelection, type ConflictDecision, type DoctorReport, type SyncConfig, type SyncPlan, type SyncState, type SyncStatus } from '../shared/types.ts';
 import { type SidecarPaths } from './paths.ts';
 import { ProcessLock } from './lock.ts';
 export interface SyncServiceOptions {
@@ -34,8 +34,8 @@ export declare class SyncService {
     status(): Promise<SyncStatus>;
     plan(): Promise<SyncPlan | undefined>;
     check(): Promise<SyncPlan>;
-    applySettings(): Promise<SyncPlan>;
-    approveExecutable(ids?: string[]): Promise<SyncPlan>;
+    applySettings(selection?: ApplySelection): Promise<SyncPlan>;
+    approveExecutable(selection: ApplySelection): Promise<SyncPlan>;
     push(): Promise<SyncPlan>;
     pull(): Promise<SyncPlan>;
     resolve(id: string, decision: ConflictDecision, path?: string[]): Promise<SyncPlan>;
@@ -52,7 +52,13 @@ export declare class SyncService {
     private buildPlan;
     private readRepoFile;
     private patchCachedSettings;
+    private assertPlanRemoteCurrent;
+    private validateSelection;
+    private settingsPlanForSelection;
     private applySettingsPlan;
+    private recordSettingsBases;
+    private recordRawBases;
+    private finishApply;
     private applyRawPlan;
     takeRelaunch(): boolean;
     private installAppliedProfiles;

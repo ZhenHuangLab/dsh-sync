@@ -1,7 +1,19 @@
 {
   "name": "dsh-sync",
-  "version": "0.1.0",
-  "description": "Policy-driven DSH config sync: sidecar Git, namespace-projected settings, executable-config review, and a theme-independent Web settings section.",
+  "version": "0.1.1",
+  "description": "Git sync for DeepSeek Harness settings and profile configuration.",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "configuration",
+    "git",
+    "sync"
+  ],
+  "homepage": "https://github.com/ZhenHuangLab/dsh-sync#readme",
+  "bugs": {
+    "url": "https://github.com/ZhenHuangLab/dsh-sync/issues"
+  },
   "license": "MIT",
   "type": "module",
   "repository": {

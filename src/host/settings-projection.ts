@@ -7,6 +7,7 @@ import type { SettingsDescriptor, SettingsPathOp as SeamOp } from '@deepseek-ai/
 import { cloneJson, deepEqual, isPlainObject } from '../shared/deep-equal.ts'
 import { encodeYaml, decodeYaml } from '../shared/yaml.ts'
 import { sha256Text } from '../shared/hash.ts'
+import { SyncError } from '../shared/errors.ts'
 import { DSH_COMPAT, type SettingsPathOp, type SyncConfig } from '../shared/types.ts'
 import { pathIsLocalOnly } from './policy.ts'
 import { mergeSettingsUser, type PathConflict } from './merge.ts'
@@ -184,11 +185,10 @@ export function mergeNamespace(
 export function diffToOps(
   current: unknown,
   desired: unknown,
-  secretPaths: readonly (readonly string[])[],
-  localOnly: (path: readonly string[]) => boolean,
+  protectedPaths: readonly (readonly string[])[],
 ): SettingsPathOp[] {
   const ops: SettingsPathOp[] = []
-  walkDiff(current, desired, [], secretPaths, localOnly, ops)
+  walkDiff(current, desired, [], protectedPaths, ops)
   return ops
 }
 
@@ -196,21 +196,22 @@ function walkDiff(
   current: unknown,
   desired: unknown,
   path: string[],
-  secretPaths: readonly (readonly string[])[],
-  localOnly: (path: readonly string[]) => boolean,
+  protectedPaths: readonly (readonly string[])[],
   ops: SettingsPathOp[],
 ): void {
-  if (isSecret(path, secretPaths) || localOnly(path)) return
-  if (deepEqual(current, desired)) return
+  if (isProtected(path, protectedPaths) || deepEqual(current, desired)) return
   const currentObj = isPlainObject(current)
   const desiredObj = isPlainObject(desired)
   if (currentObj && desiredObj) {
-    const keys = new Set([...Object.keys(current), ...Object.keys(desired)])
-    for (const key of keys) {
-      const hasC = Object.hasOwn(current, key)
-      const hasD = Object.hasOwn(desired, key)
-      walkDiff(hasC ? current[key] : undefined, hasD ? desired[key] : undefined, [...path, key], secretPaths, localOnly, ops)
+    walkObject(current, desired, path, protectedPaths, ops)
+    return
+  }
+  if (hasProtectedDescendant(path, protectedPaths)) {
+    if (desired !== undefined && !desiredObj) {
+      const label = path.length === 0 ? '<root>' : path.join('.')
+      throw new SyncError('validation', `cannot replace ${label}; it contains secret or local-only settings`)
     }
+    walkObject(currentObj ? current : {}, desiredObj ? desired : {}, path, protectedPaths, ops)
     return
   }
   if (desired === undefined) {
@@ -220,8 +221,37 @@ function walkDiff(
   ops.push({ op: 'set', path, value: cloneJson(desired) })
 }
 
-function isSecret(path: readonly string[], secrets: readonly (readonly string[])[]): boolean {
-  return secrets.some((secret) => secret.length === path.length && secret.every((part, i) => part === path[i]))
+function walkObject(
+  current: Record<string, unknown>,
+  desired: Record<string, unknown>,
+  path: string[],
+  protectedPaths: readonly (readonly string[])[],
+  ops: SettingsPathOp[],
+): void {
+  const keys = new Set([...Object.keys(current), ...Object.keys(desired)])
+  for (const key of keys) {
+    const hasCurrent = Object.hasOwn(current, key)
+    const hasDesired = Object.hasOwn(desired, key)
+    walkDiff(
+      hasCurrent ? current[key] : undefined,
+      hasDesired ? desired[key] : undefined,
+      [...path, key],
+      protectedPaths,
+      ops,
+    )
+  }
+}
+
+function isProtected(path: readonly string[], protectedPaths: readonly (readonly string[])[]): boolean {
+  return protectedPaths.some((protectedPath) =>
+    path.length >= protectedPath.length
+    && protectedPath.every((part, index) => path[index] === part))
+}
+
+function hasProtectedDescendant(path: readonly string[], protectedPaths: readonly (readonly string[])[]): boolean {
+  return protectedPaths.some((protectedPath) =>
+    protectedPath.length > path.length
+    && path.every((part, index) => protectedPath[index] === part))
 }
 
 export function toSeamOps(ops: readonly SettingsPathOp[]): SeamOp[] {

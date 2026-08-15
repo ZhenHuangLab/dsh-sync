@@ -73,12 +73,43 @@
   line-height: 22px;
 }
 
+.status {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+
+.statusHeading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.statusDot {
+  flex: 0 0 auto;
+}
+
+.statusBody {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-inline-start: 18px;
+}
+
 .row {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
+  gap: 8px;
   padding: 10px 0;
   border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+
+.rowDot {
+  flex: 0 0 auto;
+  margin-top: 6px;
 }
 
 .rowBody {
@@ -277,11 +308,12 @@
   }
 
   .row {
-    flex-direction: column;
+    flex-wrap: wrap;
   }
 
   .rowActions {
-    margin-inline-start: 0;
+    flex: 1 0 100%;
+    margin-inline-start: 18px;
   }
 }
 
@@ -290,6 +322,7 @@
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  max-height: min(70vh, 640px);
 }
 
 .reviewList {
@@ -359,4 +392,120 @@
   outline: 0;
   background: transparent;
   color: var(--dsw-alias-label-primary);
+}
+
+.reviewDiff {
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-surface-l1);
+}
+
+.reviewDiffToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+
+.reviewDiffToolbar strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reviewDiffSummary,
+.reviewDiffHint,
+.reviewDiffEmpty {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+
+.reviewDiffHint {
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+
+.reviewDiffLines {
+  overflow: auto;
+  max-height: min(54vh, 560px);
+}
+
+.reviewDiffLine {
+  display: grid;
+  grid-template-columns: 64px minmax(max-content, 1fr);
+  min-height: 24px;
+  color: var(--dsw-alias-label-primary);
+  font-family: var(--dsw-alias-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  line-height: 24px;
+}
+
+.reviewDiffLine[data-kind='add'] {
+  background: var(--dsw-alias-success-surface, var(--dsw-alias-surface-l2));
+}
+
+.reviewDiffLine[data-kind='del'] {
+  background: var(--dsw-alias-danger-surface, var(--dsw-alias-surface-l2));
+}
+
+.reviewDiffLine[data-excluded='true'] {
+  opacity: 0.5;
+}
+
+.reviewDiffChangeMeta {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 32px 32px;
+  background: inherit;
+  color: var(--dsw-alias-label-secondary);
+  text-align: right;
+}
+
+.reviewDiffToggle,
+.reviewDiffMarker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  min-height: 24px;
+  border: 0;
+  background: transparent;
+  color: currentColor;
+  font: inherit;
+}
+
+.reviewDiffToggle {
+  cursor: pointer;
+}
+
+.reviewDiffToggle:focus-visible {
+  outline: 2px solid var(--dsw-alias-focus-ring);
+  outline-offset: -2px;
+}
+
+.reviewDiffLineNumber {
+  box-sizing: border-box;
+  padding-inline-end: 8px;
+  border-inline-end: 1px solid var(--dsw-alias-border-l2);
+  user-select: none;
+}
+
+.reviewDiffText {
+  min-width: max-content;
+  margin: 0;
+  padding: 0 12px;
+  white-space: pre;
+  font: inherit;
+}
+
+.reviewDiffEmpty {
+  padding: 12px;
 }

@@ -54,7 +54,7 @@ describe('two homes against one bare remote', () => {
     expect(pkg?.fileClass).toBe('restart')
     expect(pkg?.installRequired).toBe(true)
 
-    await b.approveExecutable(['file:profiles/web/package.json'])
+    await b.approveExecutable({ planId: planB.id, ids: ['file:profiles/web/package.json'] })
     const after = await readFile(join(homeB, 'profiles', 'web', 'package.json'), 'utf8')
     expect(after).toContain('"foo": "1.0.0"')
     const liveA = await readFile(join(homeA, 'profiles', 'web', 'package.json'), 'utf8')

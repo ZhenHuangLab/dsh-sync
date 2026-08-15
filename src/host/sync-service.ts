@@ -12,6 +12,7 @@ import type {} from '@deepseek-ai/dsh-settings'
 import {
   DSH_COMPAT,
   profileFromRepoRel,
+  type ApplySelection,
   type ConflictDecision,
   type ConflictResolution,
   type DerivedRelation,
@@ -28,12 +29,15 @@ import {
 } from '../shared/types.ts'
 import { SyncError, messageOf } from '../shared/errors.ts'
 import { shortId } from '../shared/hash.ts'
-import { encodeYaml } from '../shared/yaml.ts'
+import { changeKeys, lineDiff, reconstruct } from '../shared/line-diff.ts'
+import { isPlainObject } from '../shared/deep-equal.ts'
+import { decodeYaml, encodeYaml } from '../shared/yaml.ts'
 import {
   enumerateLogicalItems,
+  localOnlyPrefixes,
   payloadJoin,
+  settingsItemId,
   settingsRepoRel,
-  pathIsLocalOnly,
 } from './policy.ts'
 import { assertCleanScan, isPublicRemoteHint, rejectHttpsUserinfo, scanTargets } from './secret-scan.ts'
 import { classifyTriple } from './merge.ts'
@@ -169,6 +173,26 @@ export class SyncService {
       const next = normalizeConfig({ ...current, ...patch })
       if (next.remoteUrl) rejectHttpsUserinfo(next.remoteUrl)
       await writeConfig(this.paths.config, next)
+      const repositoryChanged = current.remoteUrl !== next.remoteUrl
+        || current.branch !== next.branch
+        || current.payloadRoot !== next.payloadRoot
+      const projectionChanged = repositoryChanged
+        || JSON.stringify(current.selectedNamespaces) !== JSON.stringify(next.selectedNamespaces)
+        || JSON.stringify(current.selectedProfiles) !== JSON.stringify(next.selectedProfiles)
+        || current.includeHomePatch !== next.includeHomePatch
+        || current.includeAgentPresets !== next.includeAgentPresets
+        || JSON.stringify(current.localOnlyPaths) !== JSON.stringify(next.localOnlyPaths)
+      if (projectionChanged) {
+        const state = await this.state()
+        state.itemBases = {}
+        state.resolutions = []
+        if (repositoryChanged) {
+          state.baseCommit = null
+          state.lastRemoteCommit = null
+        }
+        await writeState(this.paths.state, state)
+      }
+      this.cachedPlan = undefined
       this.emit('config', next)
       return next
     })
@@ -239,28 +263,33 @@ export class SyncService {
     return this.lock.withLock(() => this.run('check', async () => this.buildPlan()))
   }
 
-  async applySettings(): Promise<SyncPlan> {
+  async applySettings(selection?: ApplySelection): Promise<SyncPlan> {
     return this.lock.withLock(() => this.run('apply-settings', async () => {
       const plan = this.cachedPlan ?? await this.buildPlan()
       if (plan.items.some((item) => item.relation === 'conflict')) {
         throw new SyncError('conflict', 'resolve conflicts before applying settings')
       }
-      await this.applySettingsPlan(plan)
-      const next = await this.buildPlan()
-      return next
+      await this.assertPlanRemoteCurrent(plan)
+      const selected = this.validateSelection(plan, selection, 'settings-namespace')
+      const next = await this.settingsPlanForSelection(plan, selection, selected)
+      const applied = await this.applySettingsPlan(next)
+      await this.recordSettingsBases(plan, applied)
+      return this.finishApply(plan)
     }))
   }
 
-  async approveExecutable(ids?: string[]): Promise<SyncPlan> {
+  async approveExecutable(selection: ApplySelection): Promise<SyncPlan> {
     return this.lock.withLock(() => this.run('approve-executable', async () => {
       const plan = this.cachedPlan ?? await this.buildPlan()
       if (plan.items.some((item) => item.relation === 'conflict')) {
         throw new SyncError('conflict', 'resolve conflicts before applying executable configuration')
       }
-      const selected = new Set(ids ?? plan.items.filter((item) => item.fileClass !== 'safe-live').map((item) => item.id))
-      await this.applyRawPlan(plan, selected)
-      if (this.ctx) await this.installAppliedProfiles(plan, selected)
-      return this.buildPlan()
+      await this.assertPlanRemoteCurrent(plan)
+      const selected = this.validateSelection(plan, selection, 'raw-file')
+      const applied = await this.applyRawPlan(plan, selected, selection?.excluded)
+      await this.recordRawBases(plan, applied)
+      if (this.ctx) await this.installAppliedProfiles(plan, applied)
+      return this.finishApply(plan)
     }))
   }
 
@@ -284,9 +313,10 @@ export class SyncService {
     return this.lock.withLock(() => this.run('pull', async () => {
       const plan = await this.buildPlan()
       if (plan.items.some((item) => item.kind === 'settings-namespace' && (item.relation === 'remote-only' || item.relation === 'mergeable'))) {
-        await this.applySettingsPlan(plan)
+        const applied = await this.applySettingsPlan(plan)
+        await this.recordSettingsBases(plan, applied)
       }
-      return this.buildPlan()
+      return this.finishApply(plan)
     }))
   }
 
@@ -305,18 +335,28 @@ export class SyncService {
         const remoteDoc = decodeSettingsDocument(await this.readRepoFile(config, plan.remoteCommit, settingsRepoRel()))
         const baseDoc = decodeSettingsDocument(await this.readRepoFile(config, plan.baseCommit, settingsRepoRel()))
         const remoteUser = remoteDoc.namespaces[item.namespace]?.user
-        const baseUser = baseDoc.namespaces[item.namespace]?.user
-        const chosen = decision === 'take-remote' ? remoteUser : stripProjection(config, item.namespace, view.user, view.secrets)
+        const syncState = await this.state()
+        const itemBase = syncState.itemBases[item.id]
+        const baseUser = itemBase?.kind === 'settings-namespace'
+          ? (itemBase.value ?? undefined)
+          : baseDoc.namespaces[item.namespace]?.user
+        const localProjected = stripProjection(config, item.namespace, view.user, view.secrets)
+        const remoteProjected = stripProjection(config, item.namespace, remoteUser, view.secrets)
+        const chosen = decision === 'take-remote' ? remoteProjected : localProjected
         if (path && path.length > 0) {
           // path-level: merge then overwrite that path
           const merged = mergeNamespace(config, item.namespace, baseUser, view.user, remoteUser, view.secrets)
           const { setPath } = await import('./settings-projection.ts')
-          const value = setPath(merged.value, path, decision === 'take-remote' ? getAt(remoteUser, path) : getAt(view.user, path))
+          const value = setPath(
+            merged.value,
+            path,
+            decision === 'take-remote' ? getAt(remoteProjected, path) : getAt(localProjected, path),
+          )
           item.relation = 'mergeable'
-          this.patchCachedSettings(plan, item.namespace, value, view)
+          this.patchCachedSettings(plan, config, item.namespace, value, view)
         } else {
           item.relation = decision === 'take-remote' ? 'remote-only' : 'local-only'
-          this.patchCachedSettings(plan, item.namespace, chosen, view)
+          this.patchCachedSettings(plan, config, item.namespace, chosen, view)
         }
       } else {
         item.relation = decision === 'take-remote' ? 'remote-only' : 'local-only'
@@ -332,7 +372,12 @@ export class SyncService {
         })
         await writeState(this.paths.state, state)
       }
-      this.cachedPlan = { ...plan, items: [...plan.items] }
+      this.cachedPlan = {
+        ...plan,
+        id: shortId(`${plan.remoteCommit ?? 'none'}:${Date.now()}:${Math.random()}`),
+        createdAt: new Date().toISOString(),
+        items: [...plan.items],
+      }
       this.emit('plan', this.cachedPlan)
       return this.cachedPlan
     }))
@@ -589,7 +634,10 @@ export class SyncService {
         }
         const localUser = stripProjection(config, item.namespace, view.user, view.secrets)
         const remoteUser = remoteSettings.namespaces[item.namespace]?.user
-        const baseUser = baseSettings.namespaces[item.namespace]?.user
+        const itemBase = state.itemBases[item.id]
+        const baseUser = itemBase?.kind === 'settings-namespace'
+          ? (itemBase.value ?? undefined)
+          : baseSettings.namespaces[item.namespace]?.user
         const hashLocal = hashOptional(JSON.stringify(localUser ?? null))
         const hashRemote = hashOptional(JSON.stringify(remoteUser ?? null))
         const hashBase = hashOptional(JSON.stringify(baseUser ?? null))
@@ -601,7 +649,7 @@ export class SyncService {
             ? stripProjection(config, item.namespace, remoteUser, view.secrets)
             : undefined
         if (desired !== undefined) {
-          const ops = diffToOps(localUser, desired, view.secrets, (path) => pathIsLocalOnly(config, item.namespace!, path))
+          const ops = diffToOps(localUser, desired, protectedSettingsPaths(config, item.namespace, view.secrets))
           if (ops.length > 0) {
             settingsSpecs.push({
               ns: item.namespace,
@@ -636,8 +684,19 @@ export class SyncService {
       }
 
       const localText = item.liveAbs ? localFiles.get(item.id) : undefined
-      const remoteText = await this.readRepoFile(config, remoteCommit, item.repoRel)
-      const baseText = await this.readRepoFile(config, state.baseCommit, item.repoRel)
+      const remoteText = normalizeRawPayload(
+        item.repoRel,
+        await this.readRepoFile(config, remoteCommit, item.repoRel),
+        localText,
+      )
+      const itemBase = state.itemBases[item.id]
+      const baseText = itemBase?.kind === 'raw-file'
+        ? (itemBase.value ?? undefined)
+        : normalizeRawPayload(
+          item.repoRel,
+          await this.readRepoFile(config, state.baseCommit, item.repoRel),
+          localText,
+        )
       const hashLocal = hashOptional(localText)
       const hashRemote = hashOptional(remoteText)
       const hashBase = hashOptional(baseText)
@@ -664,7 +723,7 @@ export class SyncService {
         hashLocal,
         hashRemote,
         hashBase,
-        hashLiveAtPlan: item.liveAbs ? await hashLive(item.liveAbs) : undefined,
+        hashLiveAtPlan: item.liveAbs ? hashOptional(localText) : undefined,
         restartRequired: delta.restart && (relation === 'remote-only' || relation === 'mergeable'),
         installRequired: delta.install && (relation === 'remote-only' || relation === 'mergeable' || relation === 'conflict'),
         preview: previewPair(item.repoRel, localText, remoteText),
@@ -688,6 +747,9 @@ export class SyncService {
     state.lastRemoteCommit = remoteCommit
     state.lastLocalCaptureHash = settingsHash
     state.pendingPlanId = plan.id
+    state.itemBases = Object.fromEntries(
+      Object.entries(state.itemBases).filter(([id]) => planItems.some((item) => item.id === id)),
+    )
     state.resolutions = pruneResolutions(state.resolutions, planItems)
     await writeState(this.paths.state, state)
     await writePrivateJson(join(this.paths.staging, 'plan.json'), plan)
@@ -704,12 +766,17 @@ export class SyncService {
     return git.showFile(ctx, rev, payloadJoin(config.payloadRoot, repoRel))
   }
 
-  private patchCachedSettings(plan: SyncPlan, ns: string, desired: unknown, view: ReturnType<typeof viewOf>): void {
+  private patchCachedSettings(
+    plan: SyncPlan,
+    config: SyncConfig,
+    ns: string,
+    desired: unknown,
+    view: ReturnType<typeof viewOf>,
+  ): void {
     const ops = diffToOps(
-      stripProjection({ localOnlyPaths: {} } as SyncConfig, ns, view.user, view.secrets),
+      stripProjection(config, ns, view.user, view.secrets),
       desired,
-      view.secrets,
-      () => false,
+      protectedSettingsPaths(config, ns, view.secrets),
     )
     plan.settings = plan.settings.filter((spec) => spec.ns !== ns)
     if (ops.length > 0) {
@@ -717,7 +784,92 @@ export class SyncService {
     }
   }
 
-  private async applySettingsPlan(plan: SyncPlan): Promise<void> {
+  private async assertPlanRemoteCurrent(plan: SyncPlan): Promise<void> {
+    const config = await this.config()
+    if (!config.remoteUrl) return
+    this.phase = 'FETCHING'
+    const ctx = await this.ensureRepo(config)
+    await git.fetchBranch(ctx, config.remoteUrl, config.branch)
+    const current = await git.revParse(ctx, `refs/remotes/origin/${config.branch}`)
+    if (current !== plan.remoteCommit) {
+      throw new SyncError('conflict', 'the remote advanced after review; check and review the diff again')
+    }
+  }
+
+  private validateSelection(
+    plan: SyncPlan,
+    selection: ApplySelection | undefined,
+    kind: PlanItem['kind'],
+  ): Set<string> {
+    const eligible = plan.items.filter((item) =>
+      item.kind === kind
+      && (item.relation === 'remote-only' || item.relation === 'mergeable')
+      && (kind !== 'raw-file' || item.fileClass !== 'safe-live'))
+    if (!selection) return new Set(eligible.map((item) => item.id))
+    if (selection.planId !== plan.id) throw new SyncError('conflict', 'the reviewed plan changed; review the diff again')
+
+    const byId = new Map(eligible.map((item) => [item.id, item]))
+    const selected = new Set(selection.ids ?? eligible.map((item) => item.id))
+    for (const id of selected) {
+      if (!byId.has(id)) throw new SyncError('validation', `item ${id} is not eligible for this apply`)
+    }
+    for (const [id, keys] of Object.entries(selection.excluded ?? {})) {
+      if (!selected.has(id)) throw new SyncError('validation', `excluded changes supplied for unselected item ${id}`)
+      const item = byId.get(id)
+      if (!item?.preview) throw new SyncError('validation', `no reviewed diff for ${id}`)
+      const valid = new Set(changeKeys(lineDiff(item.preview.oldText, item.preview.newText)))
+      if (keys.some((key) => !valid.has(key))) {
+        throw new SyncError('conflict', `the reviewed diff for ${id} changed; review it again`)
+      }
+    }
+    return selected
+  }
+
+  private async settingsPlanForSelection(
+    plan: SyncPlan,
+    selection: ApplySelection | undefined,
+    selected: ReadonlySet<string>,
+  ): Promise<SyncPlan> {
+    if (!selection) return plan
+    const config = await this.config()
+    const descriptors = this.describe()
+    const byNs = descriptorsByNs(descriptors)
+    const specs: SettingsApplySpec[] = []
+    for (const item of plan.items) {
+      if (item.kind !== 'settings-namespace' || !item.namespace || !selected.has(item.id)) continue
+      const namespace = item.namespace
+      const existing = plan.settings.find((spec) => spec.ns === namespace)
+      if (!existing) throw new SyncError('validation', `no applicable settings change for ${namespace}`)
+      const view = viewOf(byNs.get(namespace), namespace)
+      if (view.revision !== existing.expectedRevision) {
+        throw new SyncError('settings-conflict', `namespace ${namespace} changed after review`)
+      }
+      const excluded = selection.excluded?.[item.id] ?? []
+      if (excluded.length === 0) {
+        specs.push(existing)
+        continue
+      }
+      if (!item.preview) throw new SyncError('validation', `no preview for ${item.id}`)
+      const text = reconstruct(item.preview.oldText, item.preview.newText, new Set(excluded))
+      let desired: unknown
+      try {
+        desired = decodeYaml(text)
+      } catch {
+        throw new SyncError('validation', `selected lines for ${namespace} are not valid YAML`)
+      }
+      if (!isPlainObject(desired)) {
+        throw new SyncError('validation', `selected lines for ${namespace} must produce a settings object`)
+      }
+      const localUser = stripProjection(config, namespace, view.user, view.secrets)
+      const ops = diffToOps(localUser, desired, protectedSettingsPaths(config, namespace, view.secrets))
+      if (ops.length > 0) {
+        specs.push({ ns: namespace, expectedRevision: existing.expectedRevision, applies: existing.applies, ops })
+      }
+    }
+    return { ...plan, settings: specs }
+  }
+
+  private async applySettingsPlan(plan: SyncPlan): Promise<Set<string>> {
     if (!this.ctx?.settings) throw new SyncError('refused', 'settings seam is not available in this process')
     this.phase = 'APPLYING_SETTINGS'
     const descriptors = this.describe()
@@ -768,17 +920,14 @@ export class SyncService {
       }
       journal.status = 'VERIFYING'
       await writeJournal(this.paths.journal, journal)
-      const state = await this.state()
-      state.baseCommit = plan.remoteCommit
-      state.lastAppliedPlanId = plan.id
-      await writeState(this.paths.state, state)
       journal.status = 'DONE'
       await writeJournal(this.paths.journal, journal)
       await clearJournal(this.paths.journal)
+      return new Set(applied.map((entry) => entry.ns))
     } catch (error) {
       journal.status = 'RESTORING'
       await writeJournal(this.paths.journal, journal)
-      for (const entry of applied.reverse()) {
+      for (const entry of [...applied].reverse()) {
         const live = this.describe().find((item) => String(item.ns) === entry.ns)
         if (!live) continue
         try {
@@ -795,10 +944,88 @@ export class SyncService {
     }
   }
 
-  private async applyRawPlan(plan: SyncPlan, selected: Set<string>): Promise<void> {
+  private async recordSettingsBases(plan: SyncPlan, namespaces: ReadonlySet<string>): Promise<void> {
+    if (namespaces.size === 0) return
+    const config = await this.config()
+    const byNs = descriptorsByNs(this.describe())
+    const state = await this.state()
+    for (const namespace of namespaces) {
+      const view = viewOf(byNs.get(namespace), namespace)
+      const value = stripProjection(config, namespace, view.user, view.secrets)
+      state.itemBases[settingsItemId(namespace)] = { kind: 'settings-namespace', value: value ?? null }
+    }
+    state.lastAppliedPlanId = plan.id
+    await writeState(this.paths.state, state)
+  }
+
+  private async recordRawBases(plan: SyncPlan, bases: ReadonlyMap<string, string | null>): Promise<void> {
+    if (bases.size === 0) return
+    const state = await this.state()
+    for (const [id, value] of bases) state.itemBases[id] = { kind: 'raw-file', value }
+    state.lastAppliedPlanId = plan.id
+    await writeState(this.paths.state, state)
+  }
+
+  private async finishApply(plan: SyncPlan): Promise<SyncPlan> {
+    const next = await this.buildPlan()
+    const pendingRemote = next.items.some((item) =>
+      item.relation === 'remote-only' || item.relation === 'mergeable' || item.relation === 'conflict')
+    if (pendingRemote || !next.remoteCommit) return next
+
+    const state = await this.state()
+    if (state.baseCommit === next.remoteCommit && Object.keys(state.itemBases).length === 0) return next
+    state.baseCommit = next.remoteCommit
+    state.itemBases = {}
+    state.lastAppliedPlanId = plan.id
+    await writeState(this.paths.state, state)
+    return this.buildPlan()
+  }
+
+  private async applyRawPlan(
+    plan: SyncPlan,
+    selected: ReadonlySet<string>,
+    excludedByItem?: Record<string, string[]>,
+  ): Promise<Map<string, string | null>> {
     this.phase = 'APPLYING_EXECUTABLE'
     const config = await this.config()
-    const targets = plan.items.filter((item) => item.kind === 'raw-file' && selected.has(item.id) && item.relation !== 'converged' && item.relation !== 'local-only')
+    const candidates = plan.items.filter((item) => item.kind === 'raw-file' && selected.has(item.id))
+    const work: Array<{
+      item: PlanItem
+      text: string | undefined
+      baseText: string | null
+      hashBefore: string | undefined
+    }> = []
+    for (const item of candidates) {
+      if (!item.liveAbs) continue
+      const localText = await readLiveText(item.liveAbs)
+      const hashBefore = hashOptional(localText)
+      if (hashBefore !== item.hashLiveAtPlan) {
+        throw new SyncError('drift', `${item.id} changed on disk since the plan was made`)
+      }
+      const remoteText = normalizeRawPayload(
+        item.repoRel,
+        await this.readRepoFile(config, plan.remoteCommit, item.repoRel),
+        localText,
+      )
+      const excluded = new Set(excludedByItem?.[item.id] ?? [])
+      let text: string | undefined
+      let baseText: string | null
+      if (excluded.size === 0) {
+        text = remoteText
+        baseText = remoteText ?? null
+      } else {
+        const next = reconstruct(localText ?? null, remoteText ?? '', excluded)
+        if (next === localText) continue
+        text = remoteText === undefined && next === '' ? undefined : next
+        baseText = text ?? null
+      }
+      if (text !== undefined && item.repoRel.endsWith('package.json')) {
+        assertPackageJson(text, item.id)
+      }
+      if (text === localText) continue
+      work.push({ item, text, baseText, hashBefore })
+    }
+
     const journal: Journal = {
       schemaVersion: 1,
       operationId: `${plan.id}-exec`,
@@ -809,54 +1036,62 @@ export class SyncService {
       files: [],
       settings: [],
     }
-    for (const item of targets) {
-      if (!item.liveAbs) continue
-      const liveHash = await hashLive(item.liveAbs)
-      if (item.hashLiveAtPlan !== undefined && liveHash !== item.hashLiveAtPlan) {
-        throw new SyncError('drift', `${item.id} changed on disk since the plan was made`)
+    for (const entry of work) {
+      const livePath = entry.item.liveAbs
+      if (!livePath) continue
+      const liveHash = await hashLive(livePath)
+      if (liveHash !== entry.hashBefore) {
+        throw new SyncError('drift', `${entry.item.id} changed while preparing the apply`)
       }
-      const backupPath = backupJoin(this.paths.backups, journal.operationId, item.id)
-      const existed = await backupFile(item.liveAbs, backupPath)
+      const backupPath = backupJoin(this.paths.backups, journal.operationId, entry.item.id)
+      const existed = await backupFile(livePath, backupPath)
+      const backupHash = await hashLive(backupPath)
+      if (backupHash !== entry.hashBefore) {
+        throw new SyncError('drift', `${entry.item.id} changed while it was being backed up`)
+      }
       journal.files.push({
-        logicalId: item.id,
-        livePath: item.liveAbs,
+        logicalId: entry.item.id,
+        livePath,
         backupPath,
-        hashBefore: liveHash ?? null,
+        hashBefore: entry.hashBefore ?? null,
         existed,
       })
     }
     await writeJournal(this.paths.journal, journal)
+    const workById = new Map(work.map((entry) => [entry.item.id, entry]))
+    const written = new Set<string>()
     try {
       for (const file of journal.files) {
-        const item = targets.find((entry) => entry.id === file.logicalId)
-        if (!item) continue
-        const remoteText = await this.readRepoFile(config, plan.remoteCommit, item.repoRel)
-        if (remoteText === undefined) await removeLive(file.livePath, this.paths.home)
-        else {
-          const localText = item.repoRel.endsWith('package.json') ? await readLiveText(file.livePath) : undefined
-          const text = item.repoRel.endsWith('package.json') && remoteText !== undefined
-            ? preserveSelfPackage(remoteText, localText)
-            : remoteText
-          await writeLiveAtomic(file.livePath, text, this.paths.home)
+        const entry = workById.get(file.logicalId)
+        if (!entry) continue
+        const current = await hashLive(file.livePath)
+        if (current !== entry.hashBefore) {
+          throw new SyncError('drift', `${file.logicalId} changed immediately before apply`)
         }
-        file.hashAfter = await hashLive(file.livePath)
+        if (entry.text === undefined) await removeLive(file.livePath, this.paths.home)
+        else await writeLiveAtomic(file.livePath, entry.text, this.paths.home)
+        written.add(file.logicalId)
       }
       journal.status = 'VERIFYING'
       await writeJournal(this.paths.journal, journal)
       for (const file of journal.files) {
-        const item = targets.find((entry) => entry.id === file.logicalId)
-        const expected = item ? hashOptional(await this.readRepoFile(config, plan.remoteCommit, item.repoRel)) : undefined
-        if ((file.hashAfter ?? undefined) !== expected) {
-          throw new SyncError('validation', `verify failed for ${file.logicalId}`)
-        }
+        const entry = workById.get(file.logicalId)
+        const expected = hashOptional(entry?.text)
+        const actual = await hashLive(file.livePath)
+        if (actual !== expected) throw new SyncError('validation', `verify failed for ${file.logicalId}`)
+        if (actual !== undefined) file.hashAfter = actual
       }
       journal.status = 'DONE'
       await writeJournal(this.paths.journal, journal)
       await clearJournal(this.paths.journal)
+      return new Map(work.map((entry) => [entry.item.id, entry.baseText]))
     } catch (error) {
       journal.status = 'RESTORING'
       await writeJournal(this.paths.journal, journal)
-      await this.restoreJournal(journal)
+      await this.restoreJournal({
+        ...journal,
+        files: journal.files.filter((file) => written.has(file.logicalId)),
+      })
       throw error
     }
   }
@@ -867,9 +1102,12 @@ export class SyncService {
     return true
   }
 
-  private async installAppliedProfiles(plan: SyncPlan, selected: Set<string>): Promise<void> {
-    const applied = plan.items.filter((item) => selected.has(item.id) && item.kind === 'raw-file' && item.relation !== 'converged' && item.relation !== 'local-only')
-    const profiles = [...new Set(applied.filter((item) => item.repoRel.endsWith('package.json')).map((item) => profileFromRepoRel(item.repoRel)).filter((name): name is string => Boolean(name)))]
+  private async installAppliedProfiles(plan: SyncPlan, bases: ReadonlyMap<string, string | null>): Promise<void> {
+    const applied = plan.items.filter((item) => bases.has(item.id) && item.kind === 'raw-file')
+    const profiles = [...new Set(applied
+      .filter((item) => item.repoRel.endsWith('package.json') && bases.get(item.id) !== null)
+      .map((item) => profileFromRepoRel(item.repoRel))
+      .filter((name): name is string => Boolean(name)))]
     const running = currentProfile()
     for (const profile of profiles) {
       try {
@@ -958,6 +1196,7 @@ export class SyncService {
       }
       const state = await this.state()
       state.baseCommit = head
+      state.itemBases = {}
       state.lastRemoteCommit = head
       state.resolutions = []
       await writeState(this.paths.state, state)
@@ -966,6 +1205,30 @@ export class SyncService {
       throw error
     }
   }
+}
+
+function normalizeRawPayload(repoRel: string, text: string | undefined, localText: string | undefined): string | undefined {
+  if (text === undefined || !repoRel.endsWith('package.json')) return text
+  return preserveSelfPackage(text, localText)
+}
+
+function assertPackageJson(text: string, id: string): void {
+  try {
+    JSON.parse(text)
+  } catch {
+    throw new SyncError('validation', `selected lines for ${id} are not valid package.json`)
+  }
+}
+
+function protectedSettingsPaths(
+  config: SyncConfig,
+  namespace: string,
+  secrets: readonly (readonly string[])[],
+): readonly (readonly string[])[] {
+  const localOnly = localOnlyPrefixes(config, namespace)
+    .map((prefix) => prefix.split('.').filter(Boolean))
+    .filter((path) => path.length > 0)
+  return [...secrets, ...localOnly]
 }
 
 function applyStoredDecision(

@@ -6,7 +6,6 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 /// <reference path="./css-modules.d.ts" />
 import {
   Button,
-  DiffBlock,
   DisclosureRow,
   Input,
   Modal,
@@ -21,11 +20,13 @@ import { useInvoke } from '@deepseek-ai/dsh-client-web-react'
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-web-react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { ConflictDecision, DerivedRelation, DoctorReport, PlanItem, SyncConfig, SyncStatus } from '../shared/types.ts'
+import type { ApplySelection, ConflictDecision, DerivedRelation, DoctorReport, PlanItem, SyncConfig, SyncStatus } from '../shared/types.ts'
+import { changeKeys, lineDiff } from '../shared/line-diff.ts'
 import { profileFromRepoRel } from '../shared/types.ts'
 import { api } from './api.ts'
 import { GitSyncStore, messageOf, type GitSyncState } from './store.ts'
 import type { GitSyncKey } from './locales.ts'
+import { ReviewDiff } from './ReviewDiff.tsx'
 import css from './SyncSection.module.css'
 
 export interface GitSyncInjected {
@@ -95,6 +96,10 @@ function SyncSectionReady({
   const [ack, setAck] = useState(false)
   const [reviewOpen, setReviewOpen] = useState(false)
   const [execReviewed, setExecReviewed] = useState(false)
+  const [excludedByItem, setExcludedByItem] = useState<Record<string, string[]>>({})
+  const [execSelection, setExecSelection] = useState<ApplySelection | undefined>()
+  const execSelectionRef = useRef(execSelection)
+  execSelectionRef.current = execSelection
   const [batchDecision, setBatchDecision] = useState<ConflictDecision | null>(null)
   const [batchAck, setBatchAck] = useState(false)
   const [draft, setDraft] = useState<DraftConfig | null>(null)
@@ -123,9 +128,14 @@ function SyncSectionReady({
 
   useEffect(() => {
     setExecReviewed(false)
+    setExcludedByItem({})
+    setExecSelection(undefined)
+    setReviewOpen(false)
+    setRiskOpen(false)
+    setAck(false)
   }, [plan?.id])
 
-  const run = async (fn: () => Promise<unknown>, ok?: string, after?: () => void) => {
+  const run = async (fn: () => Promise<unknown>, ok?: string, after?: () => void): Promise<string | null> => {
     setBusy(true)
     setError(null)
     setNotice(null)
@@ -134,15 +144,24 @@ function SyncSectionReady({
       await controller.load()
       if (ok) setNotice(ok)
       after?.()
+      return null
     } catch (cause) {
-      setError(messageOf(cause))
+      const message = messageOf(cause)
+      setError(message)
+      return message
     } finally {
       setBusy(false)
     }
   }
 
   const [check, checking] = useInvoke(() => run(() => api.check()))
-  const [applySafe, applyingSafe] = useInvoke(() => run(() => api.applySettings(), t('saved')))
+  const [applySafe, applyingSafe] = useInvoke(() => run(() => {
+    if (!plan) return Promise.resolve()
+    const items = plan.items.filter((item) =>
+      item.kind === 'settings-namespace'
+      && (item.relation === 'remote-only' || item.relation === 'mergeable'))
+    return api.applySettings(selectionForItems(plan.id, items, excludedByItem))
+  }, t('saved')))
   const [push, pushing] = useInvoke(() => run(() => api.push(), t('saved')))
   const [save, saving] = useInvoke(() => run(async () => {
     if (!draft) return
@@ -155,9 +174,12 @@ function SyncSectionReady({
     setDoctorReport(await api.recover())
   }, t('recovered')))
   const [approve, approving] = useInvoke(() => run(async () => {
-    await api.approveExecutable()
+    const selection = execSelectionRef.current
+    if (!selection) return
+    await api.approveExecutable(selection)
     setRiskOpen(false)
     setAck(false)
+    setExecSelection(undefined)
   }, t('saved')))
   const [retry, retrying] = useInvoke(() => run(async () => undefined))
 
@@ -171,7 +193,12 @@ function SyncSectionReady({
   const hasUnappliedRemote = plan?.items.some((item) => item.relation === 'remote-only' || item.relation === 'mergeable') ?? false
   const hasChanges = conflicts.length > 0 || safeItems.length > 0 || execItems.length > 0 || outgoing.length > 0
   const canPush = Boolean(sync?.configured && !recoveryNeeded && conflicts.length === 0 && !hasUnappliedRemote && outgoing.length > 0)
-  const execNames = execItems.map((item) => item.repoRel).join(', ') || t('none')
+  const selectedExecItems = execSelection?.ids
+    ? execItems.filter((item) => execSelection.ids?.includes(item.id))
+    : execItems
+  const execNames = selectedExecItems.map((item) => item.repoRel).join(', ') || t('none')
+  const execPartial = selectedExecItems.some((item) => (execSelection?.excluded?.[item.id]?.length ?? 0) > 0)
+  const execHasSelection = selectedExecItems.some((item) => selectedChangeCount(item, execSelection?.excluded?.[item.id] ?? []) > 0)
   const conflictNames = conflicts.map((item) => item.namespace ?? item.repoRel).join(', ') || t('none')
   const installProfiles = sync?.installProfiles ?? []
   const initialLoading = !sync && (snap.status === 'idle' || snap.status === 'loading')
@@ -266,10 +293,12 @@ function SyncSectionReady({
 
       {sync && !initialLoading && !initialError && (
         <>
-          <div className={css.row}>
-            <StateDot state={dotOf(relation, sync.phase, recoveryNeeded)} />
-            <div className={css.rowBody}>
+          <div className={css.status}>
+            <div className={css.statusHeading}>
+              <StateDot className={css.statusDot} state={dotOf(relation, sync.phase, recoveryNeeded)} />
               <div className={css.rowName}>{t('status')}</div>
+            </div>
+            <div className={css.statusBody}>
               <div className={css.statusText}>{statusLabel}</div>
               <div className={css.rowMeta}>
                 {t('remote')}: {sync.remoteUrl || t('noRemote')} · {t('branch')}: {sync.branch}
@@ -349,7 +378,22 @@ function SyncSectionReady({
               )}>
                 {safeItems.length > 0 && <p className={css.hint}>{t('safeIntro')}</p>}
                 {safeItems.map((item) => (
-                  <ItemRow key={item.id} item={item} t={t} />
+                  <ItemRow
+                    key={`${plan?.id}:${item.id}`}
+                    item={item}
+                    t={t}
+                    pending={pending}
+                    editable
+                    excluded={excludedByItem[item.id] ?? []}
+                    onExcludedChange={(excluded) => setExcludedByItem((current) => ({ ...current, [item.id]: excluded }))}
+                    onApply={(excluded) => {
+                      if (!plan) return Promise.resolve(t('conflict'))
+                      return run(
+                        () => api.applySettings(selectionForItems(plan.id, [item], { [item.id]: excluded }, [item.id])),
+                        t('saved'),
+                      )
+                    }}
+                  />
                 ))}
               </Group>
 
@@ -361,7 +405,12 @@ function SyncSectionReady({
                     </Button>
                   </Tooltip>
                   <Tooltip label={approveExecHint} side="bottom" maxWidth={260} disabled={!approveExecHint}>
-                    <Button variant="outline" size="sm" disabled={approveExecDisabled} onClick={() => { setAck(false); setRiskOpen(true) }}>
+                    <Button variant="outline" size="sm" disabled={approveExecDisabled} onClick={() => {
+                      if (!plan) return
+                      setExecSelection(selectionForItems(plan.id, execItems, excludedByItem))
+                      setAck(false)
+                      setRiskOpen(true)
+                    }}>
                       {approving ? t('applyingExec') : t('approveExec')}
                     </Button>
                   </Tooltip>
@@ -369,7 +418,23 @@ function SyncSectionReady({
               )}>
                 {execItems.length > 0 && <p className={css.hint}>{t('execIntro')}</p>}
                 {execItems.map((item) => (
-                  <ItemRow key={item.id} item={item} t={t} />
+                  <ItemRow
+                    key={`${plan?.id}:${item.id}`}
+                    item={item}
+                    t={t}
+                    pending={pending}
+                    editable
+                    excluded={excludedByItem[item.id] ?? []}
+                    onExcludedChange={(excluded) => setExcludedByItem((current) => ({ ...current, [item.id]: excluded }))}
+                    onApply={(excluded) => {
+                      if (!plan) return null
+                      setExcludedByItem((current) => ({ ...current, [item.id]: excluded }))
+                      setExecSelection(selectionForItems(plan.id, [item], { [item.id]: excluded }, [item.id]))
+                      setAck(false)
+                      setRiskOpen(true)
+                      return null
+                    }}
+                  />
                 ))}
               </Group>
 
@@ -435,11 +500,15 @@ function SyncSectionReady({
       <ExecDiffReviewModal
         open={reviewOpen}
         items={execItems}
+        excludedByItem={excludedByItem}
         t={t}
+        onExcludedChange={(id, keys) => setExcludedByItem((current) => ({ ...current, [id]: keys }))}
         onClose={() => setReviewOpen(false)}
         onContinue={() => {
+          if (!plan) return
           setExecReviewed(true)
           setReviewOpen(false)
+          setExecSelection(selectionForItems(plan.id, execItems, excludedByItem))
           setAck(false)
           setRiskOpen(true)
         }}
@@ -471,12 +540,12 @@ function SyncSectionReady({
       <RiskConfirmation
         open={riskOpen}
         title={t('execRiskTitle')}
-        description={t('execRiskBody', { files: execNames })}
+        description={t(execPartial ? 'execRiskBodyPartial' : 'execRiskBody', { files: execNames })}
         acknowledgeLabel={t('execAck')}
         cancelLabel={t('execCancel')}
         confirmLabel={approving ? t('applyingExec') : t('execConfirm')}
         acknowledged={ack}
-        disabled={pending}
+        disabled={pending || !execHasSelection}
         onAcknowledgedChange={setAck}
         onCancel={() => { setRiskOpen(false); setAck(false) }}
         onConfirm={approve}
@@ -689,13 +758,17 @@ function ConfigFields({
 function ExecDiffReviewModal({
   open,
   items,
+  excludedByItem,
   t,
+  onExcludedChange,
   onClose,
   onContinue,
 }: {
   open: boolean
   items: PlanItem[]
+  excludedByItem: Record<string, string[]>
   t: TranslateNS<'settings.gitSync'>
+  onExcludedChange: (id: string, keys: string[]) => void
   onClose: () => void
   onContinue: () => void
 }): ReactNode {
@@ -714,7 +787,11 @@ function ExecDiffReviewModal({
     })
   }
 
-  const reviewed = items.length > 0 && items.every((item) => expanded.has(item.id))
+  const selected = items.reduce(
+    (count, item) => count + selectedChangeCount(item, excludedByItem[item.id] ?? []),
+    0,
+  )
+  const reviewed = items.length > 0 && selected > 0 && items.every((item) => expanded.has(item.id))
 
   return (
     <Modal
@@ -742,7 +819,17 @@ function ExecDiffReviewModal({
             onToggle={() => toggle(item.id)}
           >
             {item.preview
-              ? <DiffBlock diffs={[{ path: item.preview.path, oldText: item.preview.oldText, newText: item.preview.newText }]} />
+              ? (
+                <ReviewDiff
+                  path={item.preview.path}
+                  oldText={item.preview.oldText}
+                  newText={item.preview.newText}
+                  excluded={excludedByItem[item.id] ?? []}
+                  editable
+                  t={t}
+                  onExcludedChange={(keys) => onExcludedChange(item.id, keys)}
+                />
+              )
               : <p className={css.hint}>{t('none')}</p>}
           </DisclosureRow>
         ))}
@@ -755,13 +842,38 @@ function ExecDiffReviewModal({
   )
 }
 
-function ItemRow({ item, actions, children, t }: { item: PlanItem; actions?: ReactNode; children?: ReactNode; t: TranslateNS<'settings.gitSync'> }): ReactNode {
+function ItemRow({
+  item,
+  actions,
+  children,
+  t,
+  editable = false,
+  pending = false,
+  excluded = [],
+  onExcludedChange,
+  onApply,
+}: {
+  item: PlanItem
+  actions?: ReactNode
+  children?: ReactNode
+  t: TranslateNS<'settings.gitSync'>
+  editable?: boolean
+  pending?: boolean
+  excluded?: string[]
+  onExcludedChange?: (excluded: string[]) => void
+  onApply?: (excluded: string[]) => Promise<string | null> | string | null
+}): ReactNode {
   const [open, setOpen] = useState(false)
+  const [applyError, setApplyError] = useState<string | null>(null)
   const profile = profileFromRepoRel(item.repoRel)
+  const preview = item.preview
+  const selected = selectedChangeCount(item, excluded)
+  const canApply = Boolean(editable && onApply && selected > 0 && !pending)
+
   return (
     <div>
       <div className={css.row}>
-        <StateDot state={itemDot(item.relation)} />
+        <StateDot className={css.rowDot} state={itemDot(item.relation)} />
         <div className={css.rowBody}>
           <ItemName item={item} t={t} profile={profile} />
           <div className={css.rowMeta}>{t(ITEM_RELATION_COPY[item.relation])}</div>
@@ -771,7 +883,7 @@ function ItemRow({ item, actions, children, t }: { item: PlanItem; actions?: Rea
             {actions}
             {item.preview && (
               <Tooltip label={t('reviewDiffs')} side="bottom" maxWidth={240}>
-                <Button size="sm" variant="ghost" icon={<IconCodeOutline16 />} aria-label={t('reviewDiffs')} onClick={() => setOpen(true)} />
+                <Button size="sm" variant="ghost" icon={<IconCodeOutline16 />} aria-label={t('reviewDiffs')} onClick={() => { setApplyError(null); setOpen(true) }} />
               </Tooltip>
             )}
           </div>
@@ -784,10 +896,41 @@ function ItemRow({ item, actions, children, t }: { item: PlanItem; actions?: Rea
         title={item.preview?.path ?? item.repoRel}
         closeLabel={t('close')}
         contentClassName={css.reviewModalContent}
+        footer={editable && onApply
+          ? (
+            <div className={css.modalActions}>
+              <Button variant="ghost" size="md" onClick={() => setOpen(false)}>{t('execCancel')}</Button>
+              <Button
+                variant="primary"
+                size="md"
+                disabled={!canApply}
+                onClick={() => {
+                  void (async () => {
+                    setApplyError(null)
+                    const message = await onApply(excluded)
+                    if (message) setApplyError(message)
+                    else setOpen(false)
+                  })()
+                }}
+              >
+                {t('applyPatched')}
+              </Button>
+            </div>
+          )
+          : undefined}
       >
-        {item.preview && (
-          <DiffBlock diffs={[{ path: item.preview.path, oldText: item.preview.oldText, newText: item.preview.newText }]} />
+        {preview && (
+          <ReviewDiff
+            path={preview.path}
+            oldText={preview.oldText}
+            newText={preview.newText}
+            excluded={excluded}
+            editable={editable}
+            t={t}
+            onExcludedChange={editable ? onExcludedChange : undefined}
+          />
         )}
+        {applyError && <p className={css.error} role="alert">{applyError}</p>}
       </Modal>
     </div>
   )
@@ -950,6 +1093,32 @@ function parseLocalOnlyPaths(text: string): Record<string, string[]> | null {
     return null
   }
   return result
+}
+
+function selectedChangeCount(item: PlanItem, excluded: readonly string[]): number {
+  if (!item.preview) return 0
+  const keys = changeKeys(lineDiff(item.preview.oldText, item.preview.newText))
+  const changes = keys.length > 0 ? keys : ['file-change']
+  const excludedSet = new Set(excluded)
+  return changes.filter((key) => !excludedSet.has(key)).length
+}
+
+function selectionForItems(
+  planId: string,
+  items: readonly PlanItem[],
+  excludedByItem: Readonly<Record<string, string[]>>,
+  ids: string[] = items.map((item) => item.id),
+): ApplySelection {
+  const excluded: Record<string, string[]> = {}
+  for (const item of items) {
+    const keys = excludedByItem[item.id]
+    if (keys && keys.length > 0) excluded[item.id] = keys
+  }
+  return {
+    planId,
+    ids,
+    excluded: Object.keys(excluded).length > 0 ? excluded : undefined,
+  }
 }
 
 function draftValidationErrors(draft: DraftConfig, t: TranslateNS<'settings.gitSync'>): string[] {

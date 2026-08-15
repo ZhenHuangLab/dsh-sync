@@ -37,7 +37,7 @@ describe('settings projection', () => {
   it('derives path ops without touching unseen secret fields', () => {
     const current = { keep: 1, secret: 'hidden' }
     const desired = { keep: 2 }
-    const ops = diffToOps(current, desired, [['secret']], () => false)
+    const ops = diffToOps(current, desired, [['secret']])
     expect(ops).toEqual([{ op: 'set', path: ['keep'], value: 2 }])
     expect(ops.some((op) => op.path[0] === 'secret')).toBe(false)
   })

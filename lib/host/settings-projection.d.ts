@@ -42,7 +42,7 @@ export declare function mergeNamespace(config: SyncConfig, ns: string, baseUser:
     conflicts: PathConflict[];
     relation: ReturnType<typeof mergeSettingsUser>['relation'];
 };
-export declare function diffToOps(current: unknown, desired: unknown, secretPaths: readonly (readonly string[])[], localOnly: (path: readonly string[]) => boolean): SettingsPathOp[];
+export declare function diffToOps(current: unknown, desired: unknown, protectedPaths: readonly (readonly string[])[]): SettingsPathOp[];
 export declare function toSeamOps(ops: readonly SettingsPathOp[]): SeamOp[];
 export declare function invertOps(current: unknown, ops: readonly SettingsPathOp[]): SettingsPathOp[];
 //# sourceMappingURL=settings-projection.d.ts.map

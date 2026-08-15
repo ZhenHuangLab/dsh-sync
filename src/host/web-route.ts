@@ -4,8 +4,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { API_PREFIX, REQUEST_HEADER, REQUEST_HEADER_VALUE, type ApiResult, type ConflictDecision } from '../shared/types.ts'
+import { API_PREFIX, REQUEST_HEADER, REQUEST_HEADER_VALUE, type ApiResult, type ApplySelection, type ConflictDecision } from '../shared/types.ts'
 import { SyncError, messageOf } from '../shared/errors.ts'
+import { EOF_NEWLINE_KEY, WHOLE_FILE_KEY } from '../shared/line-diff.ts'
 import { isTrustedApiRequest } from './trust.ts'
 import { exitSoon, scheduleProcessRelaunch } from './relaunch.ts'
 import type { SyncService } from './sync-service.ts'
@@ -82,15 +83,16 @@ async function dispatch(service: SyncService, method: string, path: string, body
     return service.putConfig(body as Record<string, unknown>)
   }
   if (method === 'POST' && path === '/check') return service.check()
-  if (method === 'POST' && path === '/apply-settings') return service.applySettings()
+  if (method === 'POST' && path === '/apply-settings') return service.applySettings(parseSelection(body))
   if (method === 'POST' && path === '/approve-executable') {
-    const ids = isRecord(body) && Array.isArray(body.ids) ? body.ids.map(String) : undefined
-    return service.approveExecutable(ids)
+    const selection = parseSelection(body)
+    if (!selection) throw new SyncError('bad-request', 'executable apply requires a reviewed selection')
+    return service.approveExecutable(selection)
   }
   if (method === 'POST' && path === '/push') return service.push()
   if (method === 'POST' && path === '/pull') return service.pull()
   if (method === 'POST' && path === '/resolve') {
-    if (!isRecord(body) || typeof body.id !== 'string') throw new SyncError('bad-request', 'resolve requires id')
+    if (!isPlainRecord(body) || typeof body.id !== 'string') throw new SyncError('bad-request', 'resolve requires id')
     const decision = body.decision === 'take-remote' ? 'take-remote' : 'keep-local'
     const pathParts = Array.isArray(body.path) ? body.path.map(String) : undefined
     return service.resolve(body.id, decision as ConflictDecision, pathParts)
@@ -148,6 +150,43 @@ function header(req: IncomingMessage, name: string): string | undefined {
   return typeof value === 'string' ? value : undefined
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseSelection(body: unknown): ApplySelection | undefined {
+  if (!isPlainRecord(body)) throw new SyncError('bad-request', 'selection body must be an object')
+  const fields = Object.keys(body)
+  if (fields.length === 0) return undefined
+  const unknown = fields.find((field) => field !== 'planId' && field !== 'ids' && field !== 'excluded')
+  if (unknown) throw new SyncError('bad-request', `unknown selection field ${unknown}`)
+  if (typeof body.planId !== 'string' || body.planId.trim() === '') {
+    throw new SyncError('bad-request', 'reviewed selections require planId')
+  }
+  const ids = parseIds(body.ids)
+  const excluded = parseExcluded(body.excluded)
+  return { planId: body.planId, ids, excluded }
+}
+
+function parseIds(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length === 0 || value.some((id) => typeof id !== 'string' || id === '')) {
+    throw new SyncError('bad-request', 'ids must be a non-empty string array')
+  }
+  return [...new Set(value)]
+}
+
+function parseExcluded(value: unknown): Record<string, string[]> | undefined {
+  if (value === undefined) return undefined
+  if (!isPlainRecord(value)) throw new SyncError('bad-request', 'excluded must be an object')
+  const out: Record<string, string[]> = Object.create(null) as Record<string, string[]>
+  for (const [id, keys] of Object.entries(value)) {
+    if (id === '' || !Array.isArray(keys) || keys.some((key) =>
+      typeof key !== 'string'
+      || (key !== EOF_NEWLINE_KEY && key !== WHOLE_FILE_KEY && !/^[+-]\d+$/.test(key)))) {
+      throw new SyncError('bad-request', 'excluded values must be change-key string arrays')
+    }
+    out[id] = [...new Set(keys)]
+  }
+  return out
 }

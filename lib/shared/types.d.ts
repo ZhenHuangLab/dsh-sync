@@ -51,10 +51,19 @@ export interface ConflictResolution {
     hashLocal?: string;
     hashRemote?: string;
 }
+export type ItemBase = {
+    kind: 'settings-namespace';
+    value: unknown | null;
+} | {
+    kind: 'raw-file';
+    value: string | null;
+};
 export interface SyncState {
     schemaVersion: typeof SCHEMA_VERSION;
     device: DeviceIdentity;
     baseCommit: string | null;
+    /** Per-item accepted baseline used while other remote items remain pending. */
+    itemBases: Record<string, ItemBase>;
     lastRemoteCommit: string | null;
     lastLocalCaptureHash: string | null;
     lastAppliedPlanId: string | null;
@@ -107,6 +116,14 @@ export interface PlanItem {
     };
     /** Settings-map conflict paths; present only for path-level decisions. */
     conflicts?: PlanItemConflict[];
+}
+/** Reviewed apply subset. Omit the whole selection for an unreviewed full apply. */
+export interface ApplySelection {
+    /** Plan whose positional line keys were reviewed. */
+    planId: string;
+    ids?: string[];
+    /** Reviewed change keys excluded from apply, including EOF and whole-file fallbacks. */
+    excluded?: Record<string, string[]>;
 }
 export interface SettingsApplySpec {
     ns: string;
