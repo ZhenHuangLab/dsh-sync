@@ -66,13 +66,18 @@ export async function repoExists(repo: string): Promise<boolean> {
 }
 
 export async function configureRepo(ctx: GitContext): Promise<void> {
-  await git(ctx, ['init', '-b', 'main'])
+  if (!(await repoExists(ctx.repo))) await git(ctx, ['init', '-b', 'main'])
   await git(ctx, ['config', 'user.name', ctx.identityName])
   await git(ctx, ['config', 'user.email', ctx.identityEmail])
   await git(ctx, ['config', 'core.autocrlf', 'false'])
   await git(ctx, ['config', 'core.hooksPath', ctx.hooksEmpty])
   await writePrivate(join(ctx.repo, '.gitattributes'), '* text=auto eol=lf\n')
   await writePrivate(join(ctx.repo, '.gitignore'), `${DENY_GITIGNORE.join('\n')}\n`)
+  await git(ctx, ['add', '--', '.gitattributes', '.gitignore'])
+  const status = await git(ctx, ['status', '--porcelain=v1'])
+  if (status.stdout.trim() !== '') {
+    await git(ctx, ['commit', '-m', 'dsh-sync: initialize sidecar hygiene'])
+  }
 }
 
 export async function ensureOrigin(ctx: GitContext, remoteUrl: string, branch: string): Promise<void> {
@@ -139,7 +144,12 @@ export async function listTree(ctx: GitContext, rev: string): Promise<string[]> 
 
 export async function fetchBranch(ctx: GitContext, remoteUrl: string, branch: string): Promise<void> {
   await verifyOrigin(ctx, remoteUrl)
-  await git(ctx, ['fetch', '--no-tags', 'origin', branch])
+  try {
+    await git(ctx, ['fetch', '--no-tags', 'origin', branch])
+  } catch (error) {
+    if (error instanceof SyncError && /couldn.t find remote ref|no such ref/i.test(error.message)) return
+    throw error
+  }
 }
 
 export async function resetHard(ctx: GitContext, rev: string): Promise<void> {
@@ -163,20 +173,13 @@ export async function addPaths(ctx: GitContext, paths: readonly string[]): Promi
 }
 
 export async function commit(ctx: GitContext, message: string): Promise<string | null> {
-  const staged = await git(ctx, ['diff', '--cached', '--quiet'], { allowFail: true })
-  const unstaged = await git(ctx, ['diff', '--quiet'], { allowFail: true })
-  if (staged.stderr === '' && unstaged.stderr === '') {
-    const status = await git(ctx, ['status', '--porcelain=v1'])
-    if (status.stdout.trim() === '') return currentHead(ctx)
-  }
+  const status = await git(ctx, ['status', '--porcelain=v1'])
+  if (status.stdout.trim() === '') return currentHead(ctx)
   const result = await git(ctx, ['commit', '-m', message], { allowFail: true })
-  if (result.stderr.includes('nothing to commit') || result.stdout.includes('nothing to commit')) {
-    return currentHead(ctx)
-  }
-  if (result.stderr && !result.stdout.includes('files changed') && !result.stdout.includes(message.split('\n')[0] ?? '')) {
-    throw new SyncError('git', `commit failed: ${truncate(result.stderr || result.stdout, 800)}`)
-  }
-  return currentHead(ctx)
+  if (/nothing to commit/.test(`${result.stdout}\n${result.stderr}`)) return currentHead(ctx)
+  const head = await currentHead(ctx)
+  if (!head) throw new SyncError('git', `commit failed: ${truncate(result.stderr || result.stdout, 800)}`)
+  return head
 }
 
 export async function pushFfOnly(ctx: GitContext, remoteUrl: string, branch: string): Promise<void> {
