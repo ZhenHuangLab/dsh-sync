@@ -27,6 +27,9 @@ export function apply(ctx: Context): void {
   }, 'dsh-sync: start sidecar')
   registerCommand(ctx, service)
   ctx.inject(['webServer'], (webCtx) => {
-    registerWebRoutes(webCtx, service)
+    registerWebRoutes(webCtx, service, () => {
+      const runtime = webCtx.get('webRuntime') as { trustedHosts?: string[] } | undefined
+      return runtime?.trustedHosts ?? []
+    })
   })
 }

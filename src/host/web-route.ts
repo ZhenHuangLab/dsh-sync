@@ -11,21 +11,32 @@ import type { SyncService } from './sync-service.ts'
 
 const MAX_BODY = 256 * 1024
 
-export function registerWebRoutes(ctx: Context, service: SyncService): void {
+export function registerWebRoutes(
+  ctx: Context,
+  service: SyncService,
+  extraTrustedHosts?: () => readonly string[],
+): void {
   if (!ctx.webServer) return
   ctx.webServer.register({
     kind: 'prefix',
     path: API_PREFIX,
     handler: (req, res) => {
-      void handle(req, res, service)
+      void handle(req, res, service, extraTrustedHosts)
     },
   })
 }
 
-async function handle(req: IncomingMessage, res: ServerResponse, service: SyncService): Promise<void> {
+async function handle(
+  req: IncomingMessage,
+  res: ServerResponse,
+  service: SyncService,
+  extraTrustedHosts?: () => readonly string[],
+): Promise<void> {
   try {
     const config = await service.config()
-    if (!isTrustedApiRequest(req, config.trustedHosts)) {
+    const runtimeHosts = extraTrustedHosts?.() ?? []
+    const trustedHosts = [...new Set([...config.trustedHosts, ...runtimeHosts])]
+    if (!isTrustedApiRequest(req, trustedHosts)) {
       throw new SyncError('trust', 'request failed the loopback/same-origin trust fence')
     }
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
