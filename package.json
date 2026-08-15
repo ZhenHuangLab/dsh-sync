@@ -1,5 +1,5 @@
 {
-  "name": "@zhenhuanglab/dsh-sync",
+  "name": "dsh-sync",
   "version": "0.1.0",
   "description": "Policy-driven DSH config sync: sidecar Git, namespace-projected settings, executable-config review, and a theme-independent Web settings section.",
   "license": "MIT",

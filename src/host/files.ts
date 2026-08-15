@@ -2,6 +2,7 @@ import { copyFile, lstat, mkdir, readFile, rename, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { sha256Bytes, sha256Text } from '../shared/hash.ts'
+import { SELF_PACKAGE } from '../shared/types.ts'
 import { SyncError } from '../shared/errors.ts'
 import { DIR_MODE, FILE_MODE, isInside } from './paths.ts'
 
@@ -106,6 +107,32 @@ export function previewPair(path: string, oldText: string | undefined, newText: 
   }
 }
 
+/** Keep this plugin's own dependency + bundle row when applying a remote package.json. */
+export function preserveSelfPackage(remoteText: string, localText: string | undefined): string {
+  try {
+    const remote = JSON.parse(remoteText) as {
+      dependencies?: Record<string, string>
+      dsh?: { profile?: { bundles?: string[] } }
+    }
+    const local = localText
+      ? JSON.parse(localText) as { dependencies?: Record<string, string> }
+      : undefined
+    const spec = local?.dependencies?.[SELF_PACKAGE]
+    if (!spec) return remoteText
+    remote.dependencies = { ...remote.dependencies, [SELF_PACKAGE]: spec }
+    const bundles = remote.dsh?.profile?.bundles ?? []
+    if (!bundles.includes(SELF_PACKAGE)) {
+      remote.dsh = {
+        ...remote.dsh,
+        profile: { ...remote.dsh?.profile, bundles: [...bundles, SELF_PACKAGE] },
+      }
+    }
+    return `${JSON.stringify(remote, null, 2)}\n`
+  } catch {
+    return remoteText
+  }
+}
+
 export function packageDepDelta(localText: string | undefined, remoteText: string | undefined): { install: boolean; restart: boolean } {
   if (localText === remoteText) return { install: false, restart: false }
   if (localText === undefined || remoteText === undefined) return { install: true, restart: true }
@@ -114,8 +141,8 @@ export function packageDepDelta(localText: string | undefined, remoteText: strin
     const remote = JSON.parse(remoteText) as { dependencies?: Record<string, string> }
     const a = { ...(local.dependencies ?? {}) }
     const b = { ...(remote.dependencies ?? {}) }
-    delete a['@zhenhuanglab/dsh-sync']
-    delete b['@zhenhuanglab/dsh-sync']
+    delete a[SELF_PACKAGE]
+    delete b[SELF_PACKAGE]
     const keys = new Set([...Object.keys(a), ...Object.keys(b)])
     let changed = false
     for (const key of keys) {

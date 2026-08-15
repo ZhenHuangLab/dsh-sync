@@ -12,6 +12,8 @@ export declare function previewPair(path: string, oldText: string | undefined, n
     oldText: string | null;
     newText: string;
 } | undefined;
+/** Keep this plugin's own dependency + bundle row when applying a remote package.json. */
+export declare function preserveSelfPackage(remoteText: string, localText: string | undefined): string;
 export declare function packageDepDelta(localText: string | undefined, remoteText: string | undefined): {
     install: boolean;
     restart: boolean;

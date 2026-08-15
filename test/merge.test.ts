@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifyTriple, mergeSettingsUser } from '../src/host/merge.ts'
+import { applyPathDecision, classifyTriple, mergeSettingsUser } from '../src/host/merge.ts'
 
 describe('three-way merge', () => {
   it('classifies remote-only, local-only, converged, conflict', () => {
@@ -22,6 +22,17 @@ describe('three-way merge', () => {
     const arrayConflict = mergeSettingsUser({ list: [1] }, { list: [2] }, { list: [3] })
     expect(arrayConflict.relation).toBe('conflict')
     expect(arrayConflict.conflicts[0]?.path).toEqual(['list'])
+  })
+
+  it('applies a path decision without losing the merged rest', () => {
+    const merged = { providers: { cpa: { baseURL: 'tailscale', keep: 'local' }, other: { enabled: true } } }
+    expect(applyPathDecision(
+      merged,
+      ['providers', 'cpa', 'baseURL'],
+      'take-remote',
+      'local-value',
+      'remote-value',
+    )).toEqual({ providers: { cpa: { baseURL: 'remote-value', keep: 'local' }, other: { enabled: true } } })
   })
 
   it('treats local deletion of an unchanged key as a deletion', () => {

@@ -31,7 +31,7 @@ export declare function getPath(value: unknown, path: readonly string[]): unknow
 export declare function setPath(value: unknown, path: readonly string[], nextValue: unknown): unknown;
 export declare function encodeSettingsDocument(namespaces: Record<string, NamespaceSlice>, dshVersion?: string): string;
 export declare function decodeSettingsDocument(text: string | undefined): SettingsDocument;
-export declare function captureNamespaces(config: SyncConfig, descriptors: readonly SettingsDescriptor[]): {
+export declare function captureNamespaces(config: SyncConfig, descriptors: readonly SettingsDescriptor[], preserve?: Record<string, NamespaceSlice>): {
     document: SettingsDocument;
     pending: string[];
     views: DescriptorView[];

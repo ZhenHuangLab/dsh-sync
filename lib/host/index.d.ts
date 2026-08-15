@@ -1,5 +1,5 @@
 /**
- * Host half of @zhenhuanglab/dsh-sync.
+ * Host half of dsh-sync.
  * Registers /sync, the sidecar engine, and (when webServer exists) the fenced HTTP API.
  */
 import type { Context } from '@deepseek-ai/cordis';

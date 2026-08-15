@@ -1,4 +1,4 @@
-# @zhenhuanglab/dsh-sync
+# dsh-sync
 
 Policy-driven DeepSeek Harness config sync. This is **not** a thin `git pull` of `$DSH_HOME`.
 
@@ -12,9 +12,9 @@ Pinned to DSH `0.1.0-rc.6`.
 ## Install
 
 ```sh
-dsh plugin --profile web add @zhenhuanglab/dsh-sync
+dsh plugin --profile web add dsh-sync
 # optional, if /sync should exist in headless too:
-dsh plugin --profile headless add @zhenhuanglab/dsh-sync
+dsh plugin --profile headless add dsh-sync
 ```
 
 Then restart `dsh web`. Open **Settings → Git Sync**.
@@ -40,6 +40,8 @@ Never: `.credentials.yaml`, sessions, storages, `node_modules`, generated `cordi
 `baseURL` is **not** treated as machine-local unless you add it under local-only paths. Tailscale CPA endpoints are portable on purpose.
 
 A checkout that still looks like `my-dsh-config` (files at repo root) can set **Payload root** to “repository root”.
+
+Cloning a remote that has no `.gitattributes` is supported. Push writes sidecar hygiene files if they are missing and never `git add`s a path that is neither on disk nor already tracked. Under systemd, plugin-triggered relaunch does not spawn a second process — `Restart=always` brings the unit back.
 
 ## Commands
 

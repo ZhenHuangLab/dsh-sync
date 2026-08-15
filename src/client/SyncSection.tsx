@@ -2,23 +2,27 @@
  * Git Sync settings section. Official primitives + alias tokens only.
  * Renders null until the inject face lands. Refreshes from SSE, never on open alone.
  */
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+/// <reference path="./css-modules.d.ts" />
 import {
   Button,
   DiffBlock,
   DisclosureRow,
   Input,
+  Modal,
+  Pill,
   RiskConfirmation,
   StateDot,
+  Tooltip,
   type StateDotState,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import { IconRefreshOutline16 } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconCodeOutline16, IconRefreshOutline16, IconSettingsOutline16 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useInvoke } from '@deepseek-ai/dsh-client-web-react'
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-web-react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
-import clsx from 'clsx'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { ConflictDecision, DerivedRelation, DoctorReport, PlanItem, SyncConfig } from '../shared/types.ts'
+import type { ConflictDecision, DerivedRelation, DoctorReport, PlanItem, SyncConfig, SyncStatus } from '../shared/types.ts'
+import { profileFromRepoRel } from '../shared/types.ts'
 import { api } from './api.ts'
 import { GitSyncStore, messageOf, type GitSyncState } from './store.ts'
 import type { GitSyncKey } from './locales.ts'
@@ -45,11 +49,24 @@ const RELATION_COPY: Record<DerivedRelation, GitSyncKey> = {
   INSTALL_REQUIRED: 'installRequired',
 }
 
+const ITEM_RELATION_COPY: Record<PlanItem['relation'], GitSyncKey> = {
+  converged: 'relConverged',
+  'local-only': 'relLocal',
+  'remote-only': 'relRemote',
+  conflict: 'relConflict',
+  mergeable: 'relMergeable',
+}
+
 function dotOf(relation: DerivedRelation, phase: string, recovery: boolean): StateDotState {
   if (recovery || relation === 'CONFLICTED') return 'error'
   if (phase !== 'IDLE' && phase !== 'AWAITING_CONFIRMATION' && phase !== 'CONFLICT') return 'ongoing'
   if (relation === 'UP_TO_DATE') return 'done'
-  if (relation === 'UNCONFIGURED' || relation === 'PENDING_EXECUTABLE_APPROVAL') return 'warning'
+  return 'warning'
+}
+
+function itemDot(relation: PlanItem['relation']): StateDotState {
+  if (relation === 'conflict') return 'error'
+  if (relation === 'converged') return 'done'
   return 'warning'
 }
 
@@ -73,42 +90,54 @@ function SyncSectionReady({
   const plan = snap.plan
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
   const [riskOpen, setRiskOpen] = useState(false)
   const [ack, setAck] = useState(false)
+  const [reviewOpen, setReviewOpen] = useState(false)
+  const [execReviewed, setExecReviewed] = useState(false)
+  const [batchDecision, setBatchDecision] = useState<ConflictDecision | null>(null)
+  const [batchAck, setBatchAck] = useState(false)
   const [draft, setDraft] = useState<DraftConfig | null>(null)
   const [doctorReport, setDoctorReport] = useState<DoctorReport | undefined>()
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const configSig = sync ? configSignature(sync) : ''
+  const syncRef = useRef(sync)
+  syncRef.current = sync
 
   useEffect(() => {
     if (snap.status === 'idle') void controller.load()
   }, [controller, snap.status])
 
   useEffect(() => {
-    if (!sync) return
-    setDraft({
-      remoteUrl: sync.remoteUrl,
-      branch: sync.branch,
-      payloadRoot: sync.payloadRoot,
-      selectedNamespaces: sync.selectedNamespaces.join(', '),
-      web: sync.selectedProfiles.includes('web'),
-      headless: sync.selectedProfiles.includes('headless'),
-      includeAgentPresets: sync.includeAgentPresets,
-      includeHomePatch: sync.includeHomePatch,
-      autoApplySafeSettings: sync.autoApplySafeSettings,
-      periodicFetchMinutes: String(sync.periodicFetchMinutes),
-      trustedHosts: sync.trustedHosts.join(', '),
-      publicRemoteWarningAck: sync.publicRemoteWarningAck,
-    })
-  }, [sync])
+    const current = syncRef.current
+    if (!current) return
+    setDraft(draftFromSync(current))
+  }, [configSig])
 
-  const run = async (fn: () => Promise<unknown>, ok?: string) => {
+  const lockStale = Boolean(sync?.lock.stale)
+  const recoveryNeeded = Boolean(sync?.recoveryRequired || lockStale)
+
+  useEffect(() => {
+    if (sync && (!sync.configured || recoveryNeeded)) setAdvancedOpen(true)
+  }, [sync?.configured, recoveryNeeded])
+
+  useEffect(() => {
+    setExecReviewed(false)
+  }, [plan?.id])
+
+  const run = async (fn: () => Promise<unknown>, ok?: string, after?: () => void) => {
+    setBusy(true)
     setError(null)
     setNotice(null)
     try {
       await fn()
       await controller.load()
       if (ok) setNotice(ok)
+      after?.()
     } catch (cause) {
       setError(messageOf(cause))
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -117,97 +146,328 @@ function SyncSectionReady({
   const [push, pushing] = useInvoke(() => run(() => api.push(), t('saved')))
   const [save, saving] = useInvoke(() => run(async () => {
     if (!draft) return
-    await api.saveConfig(fromDraft(draft))
-  }, t('saved')))
+    await api.saveConfig(fromDraft(draft, t))
+  }, t('savedRunDoctor')))
   const [doctor, doctoring] = useInvoke(() => run(async () => {
     setDoctorReport(await api.doctor())
   }))
-  const [recover, recovering] = useInvoke(() => run(() => api.recover(), t('saved')))
+  const [recover, recovering] = useInvoke(() => run(async () => {
+    setDoctorReport(await api.recover())
+  }, t('recovered')))
   const [approve, approving] = useInvoke(() => run(async () => {
     await api.approveExecutable()
     setRiskOpen(false)
     setAck(false)
   }, t('saved')))
+  const [retry, retrying] = useInvoke(() => run(async () => undefined))
 
-  const pending = checking || applyingSafe || pushing || saving || doctoring || recovering || approving
+  const pending = busy || checking || applyingSafe || pushing || saving || doctoring || recovering || approving || retrying
   const relation = sync?.relation ?? 'UNCONFIGURED'
   const statusLabel = t(RELATION_COPY[relation])
   const safeItems = plan?.items.filter((item) => item.kind === 'settings-namespace' && item.relation !== 'converged' && item.relation !== 'conflict' && item.relation !== 'local-only') ?? []
   const execItems = plan?.items.filter((item) => item.fileClass !== 'safe-live' && item.relation !== 'converged' && item.relation !== 'local-only' && item.relation !== 'conflict') ?? []
   const conflicts = plan?.items.filter((item) => item.relation === 'conflict') ?? []
+  const outgoing = plan?.items.filter((item) => item.relation === 'local-only') ?? []
+  const hasUnappliedRemote = plan?.items.some((item) => item.relation === 'remote-only' || item.relation === 'mergeable') ?? false
+  const hasChanges = conflicts.length > 0 || safeItems.length > 0 || execItems.length > 0 || outgoing.length > 0
+  const canPush = Boolean(sync?.configured && !recoveryNeeded && conflicts.length === 0 && !hasUnappliedRemote && outgoing.length > 0)
   const execNames = execItems.map((item) => item.repoRel).join(', ') || t('none')
+  const conflictNames = conflicts.map((item) => item.namespace ?? item.repoRel).join(', ') || t('none')
+  const installProfiles = sync?.installProfiles ?? []
+  const initialLoading = !sync && (snap.status === 'idle' || snap.status === 'loading')
+  const initialError = !sync && snap.status === 'error'
+  const dirty = Boolean(sync && draft && draftSignature(draft) !== configSig)
+  const configErrors = draft ? draftValidationErrors(draft, t) : []
+  const saveDisabled = pending || !dirty || configErrors.length > 0
+
+  const checkDisabled = pending || initialLoading || recoveryNeeded
+  const checkHint = sync?.recoveryRequired ? t('checkHintRecovery') : lockStale ? t('checkHintLock') : pending ? t('checkHintPending') : t('emptyPlan')
+
+  const operationHint = (specific?: string) => {
+    if (sync?.recoveryRequired) return t('applyHintRecovery')
+    if (lockStale) return t('checkHintLock')
+    if (!sync?.configured) return t('hintUnconfigured')
+    if (pending) return t('checkHintPending')
+    return specific ?? ''
+  }
+
+  const applySafeDisabled = pending || !sync?.configured || recoveryNeeded || conflicts.length > 0 || safeItems.length === 0
+  const applySafeHint = operationHint(conflicts.length > 0 ? t('applyHintConflict') : safeItems.length === 0 ? t('applyHintNoSafe') : '')
+
+  const reviewExecDisabled = pending || !sync?.configured || recoveryNeeded || conflicts.length > 0 || execItems.length === 0
+  const reviewExecHint = operationHint(conflicts.length > 0 ? t('execHintConflict') : execItems.length === 0 ? t('execHintNoExec') : '')
+
+  const approveExecDisabled = reviewExecDisabled || !execReviewed
+  const approveExecHint = operationHint(conflicts.length > 0 ? t('execHintConflict') : execItems.length === 0 ? t('execHintNoExec') : !execReviewed ? t('execHintReview') : '')
+
+  const pushDisabled = pending || !canPush
+  const pushHint = operationHint(conflicts.length > 0 ? t('pushHintConflict') : hasUnappliedRemote ? t('pushHintRemote') : outgoing.length === 0 ? t('pushHintNoOutgoing') : '')
+
+  const resolveAllDisabled = pending || recoveryNeeded
+  const resolveAllHint = sync?.recoveryRequired ? t('applyHintRecovery') : lockStale ? t('checkHintLock') : pending ? t('checkHintPending') : conflicts.length === 0 ? t('resolveHintNone') : ''
+
+  const advancedHint = dirty ? `${t('advancedTitle')} · ${t('unsavedConfig')}` : t('advancedTitle')
 
   return (
     <section className={css.section}>
-      <h2 className={css.title}>{t('title')}</h2>
-      <p className={css.intro}>{t('intro')}</p>
-      {sync && (
-        <div className={css.row}>
-          <StateDot state={dotOf(relation, sync.phase, sync.recoveryRequired)} />
-          <div className={css.rowBody}>
-            <div className={css.rowName}>{t('status')}</div>
-            <div className={css.statusText}>{statusLabel}</div>
-            <div className={css.rowMeta}>
-              {t('remote')}: {sync.remoteUrl || t('noRemote')} · {t('branch')}: {sync.branch}
-              {sync.lastOperation ? ` · ${t('lastOp')}: ${sync.lastOperation.name}` : ''}
-            </div>
-          </div>
+      <header className={css.header}>
+        <div className={css.headerCopy}>
+          <Tooltip label={t('intro')} side="bottom" maxWidth={320}>
+            <h2 className={css.title}>{t('title')}</h2>
+          </Tooltip>
         </div>
-      )}
-      {sync?.publicRemote && (
-        <p className={css.notice} role="status">{t('publicRemote')}</p>
-      )}
-      {sync?.recoveryRequired && (
-        <p className={css.notice} role="status">{t('recoveryRequired')}</p>
-      )}
-      {!sync?.configured && (
-        <p className={css.notice}>{t('writableNotice')}</p>
-      )}
-      <div className={css.actions}>
-        <Button className={css.actionWide} variant="outline" size="md" icon={<IconRefreshOutline16 />} disabled={pending} onClick={check}>
-          {checking ? t('checking') : t('check')}
-        </Button>
-        <Button className={css.actionWide} variant="primary" size="md" disabled={pending || safeItems.length === 0 || sync?.recoveryRequired} onClick={applySafe}>
-          {applyingSafe ? t('applyingSettings') : t('applySettings')}
-        </Button>
-        <Button className={css.actionWide} variant="outline" size="md" disabled={pending || !sync?.configured || sync.recoveryRequired} onClick={push}>
-          {pushing ? t('pushing') : t('push')}
-        </Button>
-      </div>
+        <div className={css.headerActions}>
+          <Tooltip label={checkHint} side="bottom" maxWidth={260} disabled={!checkHint}>
+            <Button
+              variant="outline"
+              size="sm"
+              icon={<IconRefreshOutline16 />}
+              disabled={checkDisabled}
+              onClick={check}
+            >
+              {checking ? t('checking') : t('check')}
+            </Button>
+          </Tooltip>
+          <Tooltip label={advancedHint} side="bottom" maxWidth={260}>
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<IconSettingsOutline16 />}
+              aria-label={t('advancedTitle')}
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((value) => !value)}
+            />
+          </Tooltip>
+        </div>
+      </header>
+
       <div className={css.live} aria-live="polite">
         {notice && <p className={css.savedNotice}>{notice}</p>}
-        {(error || snap.error) && <p className={css.error}>{error ?? snap.error}</p>}
+        {error && <p className={css.error}>{error}</p>}
+        {!error && snap.error && sync && <p className={css.error}>{snap.error}</p>}
       </div>
 
-      <h3 className={css.groupTitle}>{t('safeTitle')}</h3>
-      <p className={css.intro}>{t('safeIntro')}</p>
-      {safeItems.length === 0 ? <p className={css.rowMeta}>{t('emptySafe')}</p> : safeItems.map((item) => (
-        <ItemRow key={item.id} item={item} />
-      ))}
+      {initialLoading && (
+        <div className={css.skeleton} aria-busy="true">
+          <span className={css.skeletonLine} />
+          <span className={css.skeletonLine} />
+          <span className={css.skeletonLine} />
+        </div>
+      )}
 
-      <h3 className={css.groupTitle}>{t('conflictsTitle')}</h3>
-      <p className={css.intro}>{t('conflictsIntro')}</p>
-      {conflicts.length === 0 ? <p className={css.rowMeta}>{t('emptyConflicts')}</p> : conflicts.map((item) => (
-        <ItemRow key={item.id} item={item} actions={(
-          <>
-            <Button size="sm" variant="ghost" disabled={pending} onClick={() => void run(() => api.resolve(item.id, 'keep-local' satisfies ConflictDecision))}>{t('keepLocal')}</Button>
-            <Button size="sm" variant="ghost" disabled={pending} onClick={() => void run(() => api.resolve(item.id, 'take-remote'))}>{t('takeRemote')}</Button>
-          </>
-        )} />
-      ))}
-
-      <h3 className={css.groupTitle}>{t('execTitle')}</h3>
-      <p className={css.intro}>{t('execIntro')}</p>
-      {execItems.length === 0 ? <p className={css.rowMeta}>{t('emptyExec')}</p> : execItems.map((item) => (
-        <ItemRow key={item.id} item={item} />
-      ))}
-      {execItems.length > 0 && (
-        <div className={css.actions}>
-          <Button className={css.actionWide} variant="primary" size="md" disabled={pending || sync?.recoveryRequired} onClick={() => { setAck(false); setRiskOpen(true) }}>
-            {t('approveExec')}
+      {initialError && (
+        <div className={css.emptyBlock}>
+          <p className={css.error}>{snap.error}</p>
+          <Button variant="outline" size="md" disabled={pending} onClick={retry}>
+            {retrying ? t('retrying') : t('retry')}
           </Button>
         </div>
       )}
+
+      {sync && !initialLoading && !initialError && (
+        <>
+          <div className={css.row}>
+            <StateDot state={dotOf(relation, sync.phase, recoveryNeeded)} />
+            <div className={css.rowBody}>
+              <div className={css.rowName}>{t('status')}</div>
+              <div className={css.statusText}>{statusLabel}</div>
+              <div className={css.rowMeta}>
+                {t('remote')}: {sync.remoteUrl || t('noRemote')} · {t('branch')}: {sync.branch}
+                {sync.lastOperation ? ` · ${t('lastOp')}: ${sync.lastOperation.name}` : ''}
+              </div>
+            </div>
+          </div>
+          {sync.publicRemote && <p className={css.notice} role="status">{t('publicRemote')}</p>}
+          {recoveryNeeded && (
+            <div className={css.recoveryRow} role="status">
+              <div className={css.recoveryCopy}>
+                <p className={css.notice}>{sync.recoveryRequired ? t('recoveryRequired') : t('staleLockNotice')}</p>
+                {lockStale && (
+                  <p className={css.hint}>{sync.lock.host ?? 'unknown'} pid {sync.lock.pid ?? '?'}</p>
+                )}
+              </div>
+              <Button variant="primary" size="sm" disabled={pending} onClick={recover}>
+                {recovering ? t('recovering') : t('recover')}
+              </Button>
+            </div>
+          )}
+          {!sync.configured && <p className={css.notice}>{t('writableNotice')}</p>}
+          {sync.relaunching && <p className={css.savedNotice} role="status">{t('relaunching')}</p>}
+
+          {plan && (
+            <>
+              {!hasChanges && <p className={css.savedNotice}>{t('emptyState')}</p>}
+              <Group title={t('conflictsTitle')} count={conflicts.length} empty={conflicts.length === 0 ? t('emptyConflicts') : undefined} actions={(
+                <div className={css.groupActions}>
+                  <Tooltip label={resolveAllHint} side="bottom" maxWidth={260} disabled={!resolveAllHint}>
+                    <Button size="sm" variant="ghost" disabled={resolveAllDisabled} onClick={() => { setBatchAck(false); setBatchDecision('keep-local') }}>{t('keepAll')}</Button>
+                  </Tooltip>
+                  <Tooltip label={resolveAllHint} side="bottom" maxWidth={260} disabled={!resolveAllHint}>
+                    <Button size="sm" variant="ghost" disabled={resolveAllDisabled} onClick={() => { setBatchAck(false); setBatchDecision('take-remote') }}>{t('takeAll')}</Button>
+                  </Tooltip>
+                </div>
+              )}>
+                {conflicts.map((item) => (
+                  item.kind === 'settings-namespace' && item.conflicts?.length
+                    ? (
+                      <ItemRow key={item.id} item={item} t={t}>
+                        <div className={css.pathConflictList}>
+                          {item.conflicts.map((conflict) => (
+                            <div className={css.pathConflictRow} key={conflict.path.join('.')}>
+                              <span className={css.pathConflictName}>{conflict.path.join('.')}</span>
+                              <div className={css.rowActions}>
+                                <Button size="sm" variant="ghost" disabled={resolveAllDisabled} onClick={() => void run(() => api.resolve(item.id, 'keep-local' satisfies ConflictDecision, conflict.path))}>{t('keepLocal')}</Button>
+                                <Button size="sm" variant="ghost" disabled={resolveAllDisabled} onClick={() => void run(() => api.resolve(item.id, 'take-remote', conflict.path))}>{t('takeRemote')}</Button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </ItemRow>
+                    )
+                    : (
+                      <ItemRow
+                        key={item.id}
+                        item={item}
+                        t={t}
+                        actions={(
+                          <>
+                            <Button size="sm" variant="ghost" disabled={resolveAllDisabled} onClick={() => void run(() => api.resolve(item.id, 'keep-local' satisfies ConflictDecision))}>{t('keepLocal')}</Button>
+                            <Button size="sm" variant="ghost" disabled={resolveAllDisabled} onClick={() => void run(() => api.resolve(item.id, 'take-remote'))}>{t('takeRemote')}</Button>
+                          </>
+                        )}
+                      />
+                    )
+                ))}
+              </Group>
+
+              <Group title={t('safeTitle')} count={safeItems.length} empty={safeItems.length === 0 ? t('emptySafe') : undefined} actions={(
+                <Tooltip label={applySafeHint} side="bottom" maxWidth={260} disabled={!applySafeHint}>
+                  <Button variant="outline" size="sm" disabled={applySafeDisabled} onClick={applySafe}>
+                    {applyingSafe ? t('applyingSettings') : t('applySettings')}
+                  </Button>
+                </Tooltip>
+              )}>
+                {safeItems.length > 0 && <p className={css.hint}>{t('safeIntro')}</p>}
+                {safeItems.map((item) => (
+                  <ItemRow key={item.id} item={item} t={t} />
+                ))}
+              </Group>
+
+              <Group title={t('execTitle')} count={execItems.length} empty={execItems.length === 0 ? t('emptyExec') : undefined} actions={(
+                <div className={css.groupActions}>
+                  <Tooltip label={reviewExecHint} side="bottom" maxWidth={260} disabled={!reviewExecHint}>
+                    <Button variant="outline" size="sm" disabled={reviewExecDisabled} onClick={() => { setAck(false); setReviewOpen(true) }}>
+                      {t('reviewAllDiffs')}
+                    </Button>
+                  </Tooltip>
+                  <Tooltip label={approveExecHint} side="bottom" maxWidth={260} disabled={!approveExecHint}>
+                    <Button variant="outline" size="sm" disabled={approveExecDisabled} onClick={() => { setAck(false); setRiskOpen(true) }}>
+                      {approving ? t('applyingExec') : t('approveExec')}
+                    </Button>
+                  </Tooltip>
+                </div>
+              )}>
+                {execItems.length > 0 && <p className={css.hint}>{t('execIntro')}</p>}
+                {execItems.map((item) => (
+                  <ItemRow key={item.id} item={item} t={t} />
+                ))}
+              </Group>
+
+              <Group title={t('outgoingTitle')} count={outgoing.length} empty={outgoing.length === 0 ? t('emptyOutgoing') : undefined} actions={(
+                <Tooltip label={pushHint} side="bottom" maxWidth={260} disabled={!pushHint}>
+                  <Button variant="outline" size="sm" disabled={pushDisabled} onClick={push}>
+                    {pushing ? t('pushing') : t('push')}
+                  </Button>
+                </Tooltip>
+              )}>
+                {outgoing.map((item) => (
+                  <ItemRow key={item.id} item={item} t={t} />
+                ))}
+              </Group>
+
+              {(sync.installRequired || sync.restartRequired) && (
+                <Group title={t('followUp')} count={installProfiles.length + (sync.restartRequired ? 1 : 0)}>
+                  {installProfiles.map((profile) => (
+                    <p key={profile} className={css.notice}>{t('installHint', { profile })}</p>
+                  ))}
+                  {sync.restartRequired && <p className={css.notice}>{t('restartHint')}</p>}
+                </Group>
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {advancedOpen && (
+        <section className={css.advanced}>
+          <ConfigFields
+            draft={draft}
+            pending={pending}
+            publicRemote={Boolean(sync?.publicRemote)}
+            dirty={dirty}
+            saveDisabled={saveDisabled}
+            errors={configErrors}
+            t={t}
+            onChange={setDraft}
+            onSave={save}
+            saving={saving}
+          />
+          <h3 className={css.groupTitle}>{t('doctorTitle')}</h3>
+          <div className={css.groupActions}>
+            <Tooltip label={sync?.recoveryRequired ? t('applyHintRecovery') : lockStale ? t('checkHintLock') : ''} side="bottom" maxWidth={260} disabled={!recoveryNeeded}>
+              <Button variant="outline" size="md" disabled={pending} onClick={doctor}>{doctoring ? t('doctoring') : t('doctor')}</Button>
+            </Tooltip>
+            <Button variant={recoveryNeeded ? 'primary' : 'outline'} size="md" disabled={pending} onClick={recover}>
+              {recovering ? t('recovering') : t('recover')}
+            </Button>
+          </div>
+          {doctorReport && (
+            <ul className={css.report}>
+              {doctorReport.issues.length === 0 && <li className={css.savedNotice}>{t('doctorOk')}</li>}
+              {doctorReport.issues.map((issue) => (
+                <li key={`${issue.code}:${issue.message}`} className={css.reportItem}>{issue.severity}: {issue.message}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      <ExecDiffReviewModal
+        open={reviewOpen}
+        items={execItems}
+        t={t}
+        onClose={() => setReviewOpen(false)}
+        onContinue={() => {
+          setExecReviewed(true)
+          setReviewOpen(false)
+          setAck(false)
+          setRiskOpen(true)
+        }}
+      />
+
+      <RiskConfirmation
+        open={batchDecision !== null}
+        title={batchDecision === 'keep-local' ? t('keepAllConfirmTitle') : t('takeAllConfirmTitle')}
+        description={t('batchConfirmBody', { files: conflictNames })}
+        acknowledgeLabel={t('batchConfirmAck')}
+        cancelLabel={t('execCancel')}
+        confirmLabel={batchDecision === 'keep-local' ? t('keepAll') : t('takeAll')}
+        acknowledged={batchAck}
+        disabled={pending}
+        onAcknowledgedChange={setBatchAck}
+        onCancel={() => { setBatchDecision(null); setBatchAck(false) }}
+        onConfirm={() => {
+          const decision = batchDecision
+          if (!decision) return
+          void run(async () => {
+            for (const item of conflicts) await api.resolve(item.id, decision)
+          }, t('saved'), () => {
+            setBatchDecision(null)
+            setBatchAck(false)
+          })
+        }}
+      />
+
       <RiskConfirmation
         open={riskOpen}
         title={t('execRiskTitle')}
@@ -221,125 +481,314 @@ function SyncSectionReady({
         onCancel={() => { setRiskOpen(false); setAck(false) }}
         onConfirm={approve}
       />
-
-      {(sync?.installRequired || sync?.restartRequired) && (
-        <>
-          <h3 className={css.groupTitle}>{t('followUp')}</h3>
-          {sync.installRequired && <p className={css.notice}>{t('installHint', { profile: 'web' })}</p>}
-          {sync.restartRequired && <p className={css.notice}>{t('restartHint')}</p>}
-        </>
-      )}
-
-      <h3 className={css.groupTitle}>{t('configTitle')}</h3>
-      {draft && (
-        <>
-          <label className={css.field}>
-            <span className={css.label}>{t('remoteUrl')}</span>
-            <Input value={draft.remoteUrl} onChange={(event) => setDraft({ ...draft, remoteUrl: event.target.value })} disabled={pending} />
-            <p className={css.hint}>{t('remoteHint')}</p>
-          </label>
-          <label className={css.field}>
-            <span className={css.label}>{t('branchLabel')}</span>
-            <Input value={draft.branch} onChange={(event) => setDraft({ ...draft, branch: event.target.value })} disabled={pending} />
-          </label>
-          <label className={css.field}>
-            <span className={css.label}>{t('payloadRoot')}</span>
-            <select className={css.nativeControl} value={draft.payloadRoot} disabled={pending} onChange={(event) => setDraft({ ...draft, payloadRoot: event.target.value === '.' ? '.' : 'payload' })}>
-              <option value="payload">{t('payloadPayload')}</option>
-              <option value=".">{t('payloadDot')}</option>
-            </select>
-          </label>
-          <label className={css.field}>
-            <span className={css.label}>{t('namespaces')}</span>
-            <Input value={draft.selectedNamespaces} onChange={(event) => setDraft({ ...draft, selectedNamespaces: event.target.value })} disabled={pending} />
-            <p className={css.hint}>{t('namespacesHint')}</p>
-          </label>
-          <label className={css.checkRow}>
-            <input className={css.nativeControl} type="checkbox" checked={draft.web} disabled={pending} onChange={(event) => setDraft({ ...draft, web: event.target.checked })} />
-            {t('profileWeb')}
-          </label>
-          <label className={css.checkRow}>
-            <input className={css.nativeControl} type="checkbox" checked={draft.headless} disabled={pending} onChange={(event) => setDraft({ ...draft, headless: event.target.checked })} />
-            {t('profileHeadless')}
-          </label>
-          <label className={css.checkRow}>
-            <input className={css.nativeControl} type="checkbox" checked={draft.includeAgentPresets} disabled={pending} onChange={(event) => setDraft({ ...draft, includeAgentPresets: event.target.checked })} />
-            {t('includePresets')}
-          </label>
-          <label className={css.checkRow}>
-            <input className={css.nativeControl} type="checkbox" checked={draft.includeHomePatch} disabled={pending} onChange={(event) => setDraft({ ...draft, includeHomePatch: event.target.checked })} />
-            {t('includeHomePatch')}
-          </label>
-          <label className={css.checkRow}>
-            <input className={css.nativeControl} type="checkbox" checked={draft.autoApplySafeSettings} disabled={pending} onChange={(event) => setDraft({ ...draft, autoApplySafeSettings: event.target.checked })} />
-            {t('autoSafe')}
-          </label>
-          {sync?.publicRemote && (
-            <label className={css.checkRow}>
-              <input className={css.nativeControl} type="checkbox" checked={draft.publicRemoteWarningAck} disabled={pending} onChange={(event) => setDraft({ ...draft, publicRemoteWarningAck: event.target.checked })} />
-              {t('ackPublic')}
-            </label>
-          )}
-          <label className={css.field}>
-            <span className={css.label}>{t('periodic')}</span>
-            <Input value={draft.periodicFetchMinutes} onChange={(event) => setDraft({ ...draft, periodicFetchMinutes: event.target.value })} disabled={pending} />
-          </label>
-          <label className={css.field}>
-            <span className={css.label}>{t('trustedHosts')}</span>
-            <Input value={draft.trustedHosts} onChange={(event) => setDraft({ ...draft, trustedHosts: event.target.value })} disabled={pending} />
-            <p className={css.hint}>{t('trustedHint')}</p>
-          </label>
-          <div className={css.actions}>
-            <Button className={css.actionWide} variant="primary" size="md" disabled={pending} onClick={save}>
-              {saving ? t('saving') : t('saveConfig')}
-            </Button>
-          </div>
-        </>
-      )}
-
-      <h3 className={css.groupTitle}>{t('doctorTitle')}</h3>
-      <div className={css.actions}>
-        <Button className={css.actionWide} variant="outline" size="md" disabled={pending} onClick={doctor}>{t('doctor')}</Button>
-        <Button className={css.actionWide} variant="outline" size="md" disabled={pending || !sync?.recoveryRequired} onClick={recover}>
-          {recovering ? t('recovering') : t('recover')}
-        </Button>
-      </div>
-      {doctorReport && (
-        <ul className={css.rowMeta}>
-          {doctorReport.issues.length === 0 && <li>{t('none')}</li>}
-          {doctorReport.issues.map((issue) => (
-            <li key={`${issue.code}:${issue.message}`}>{issue.severity}: {issue.message}</li>
-          ))}
-        </ul>
-      )}
     </section>
   )
 }
 
-function ItemRow({ item, actions }: { item: PlanItem; actions?: ReactNode }): ReactNode {
+function Group({
+  title,
+  count,
+  actions,
+  empty,
+  children,
+}: {
+  title: ReactNode
+  count: number
+  actions?: ReactNode
+  empty?: ReactNode
+  children?: ReactNode
+}): ReactNode {
+  return (
+    <section className={css.group}>
+      <div className={css.groupHeading}>
+        <h3 className={css.groupTitle}>{title}</h3>
+        <span className={css.groupCount}>{count}</span>
+      </div>
+      {actions}
+      {children}
+      {empty && <p className={css.hint}>{empty}</p>}
+    </section>
+  )
+}
+
+function TokenInput({
+  value,
+  disabled,
+  ariaLabel,
+  removeLabel,
+  onChange,
+}: {
+  value: string
+  disabled: boolean
+  ariaLabel: string
+  removeLabel: (token: string) => string
+  onChange: (value: string) => void
+}): ReactNode {
+  const [draft, setDraft] = useState('')
+  const tokens = value.split(',').map((item) => item.trim()).filter(Boolean)
+
+  const commit = (raw: string) => {
+    const additions = raw.split(',').map((item) => item.trim()).filter(Boolean)
+    if (additions.length > 0) {
+      const next = [...tokens]
+      for (const addition of additions) {
+        if (!next.includes(addition)) next.push(addition)
+      }
+      onChange(next.join(', '))
+    }
+    setDraft('')
+  }
+
+  return (
+    <div className={css.tokenField}>
+      {tokens.map((token) => (
+        <Pill key={token} disabled={disabled} aria-label={removeLabel(token)} onClick={() => onChange(tokens.filter((item) => item !== token).join(', '))}>
+          {token} ×
+        </Pill>
+      ))}
+      <input
+        className={`${css.nativeControl} ${css.tokenNative}`}
+        value={draft}
+        disabled={disabled}
+        aria-label={ariaLabel}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={(event) => commit(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ',') {
+            event.preventDefault()
+            commit(draft)
+          } else if (event.key === 'Backspace' && draft === '' && tokens.length > 0) {
+            onChange(tokens.slice(0, -1).join(', '))
+          }
+        }}
+      />
+    </div>
+  )
+}
+
+function ConfigFields({
+  draft,
+  pending,
+  publicRemote,
+  dirty,
+  saveDisabled,
+  errors,
+  t,
+  onChange,
+  onSave,
+  saving,
+}: {
+  draft: DraftConfig | null
+  pending: boolean
+  publicRemote: boolean
+  dirty: boolean
+  saveDisabled: boolean
+  errors: string[]
+  t: TranslateNS<'settings.gitSync'>
+  onChange: (draft: DraftConfig) => void
+  onSave: () => void
+  saving: boolean
+}): ReactNode {
+  if (!draft) return null
+  return (
+    <>
+      <h3 className={css.groupTitle}>{t('configTitle')}</h3>
+      <label className={css.field}>
+        <Tooltip label={t('remoteHint')} side="bottom" maxWidth={280}>
+          <span className={css.label}>{t('remoteUrl')}</span>
+        </Tooltip>
+        <Input value={draft.remoteUrl} onChange={(event) => onChange({ ...draft, remoteUrl: event.target.value })} disabled={pending} />
+      </label>
+      <label className={css.field}>
+        <span className={css.label}>{t('branchLabel')}</span>
+        <Input value={draft.branch} onChange={(event) => onChange({ ...draft, branch: event.target.value })} disabled={pending} />
+      </label>
+      <label className={css.field}>
+        <span className={css.label}>{t('payloadRoot')}</span>
+        <select className={css.nativeControl} value={draft.payloadRoot} disabled={pending} onChange={(event) => onChange({ ...draft, payloadRoot: event.target.value === '.' ? '.' : 'payload' })}>
+          <option value="payload">{t('payloadPayload')}</option>
+          <option value=".">{t('payloadDot')}</option>
+        </select>
+      </label>
+      <label className={css.field}>
+        <Tooltip label={t('namespacesHint')} side="bottom" maxWidth={280}>
+          <span className={css.label}>{t('namespaces')}</span>
+        </Tooltip>
+        <TokenInput value={draft.selectedNamespaces} disabled={pending} ariaLabel={t('namespaces')} removeLabel={(token) => t('removeToken', { token })} onChange={(value) => onChange({ ...draft, selectedNamespaces: value })} />
+      </label>
+      <label className={css.field}>
+        <Tooltip label={t('localOnlyPathsHint')} side="bottom" maxWidth={320}>
+          <span className={css.label}>{t('localOnlyPathsTitle')}</span>
+        </Tooltip>
+        <textarea
+          className={`${css.nativeControl} ${css.textareaControl}`}
+          value={draft.localOnlyPathsText}
+          rows={6}
+          disabled={pending}
+          onChange={(event) => onChange({ ...draft, localOnlyPathsText: event.target.value })}
+        />
+      </label>
+      <label className={css.checkRow}>
+        <input className={css.nativeControl} type="checkbox" checked={draft.web} disabled={pending} onChange={(event) => onChange({ ...draft, web: event.target.checked })} />
+        {t('profileWeb')}
+      </label>
+      <label className={css.checkRow}>
+        <input className={css.nativeControl} type="checkbox" checked={draft.headless} disabled={pending} onChange={(event) => onChange({ ...draft, headless: event.target.checked })} />
+        {t('profileHeadless')}
+      </label>
+      <label className={css.checkRow}>
+        <input className={css.nativeControl} type="checkbox" checked={draft.includeAgentPresets} disabled={pending} onChange={(event) => onChange({ ...draft, includeAgentPresets: event.target.checked })} />
+        {t('includePresets')}
+      </label>
+      <label className={css.checkRow}>
+        <input className={css.nativeControl} type="checkbox" checked={draft.includeHomePatch} disabled={pending} onChange={(event) => onChange({ ...draft, includeHomePatch: event.target.checked })} />
+        {t('includeHomePatch')}
+      </label>
+      <label className={css.checkRow}>
+        <input className={css.nativeControl} type="checkbox" checked={draft.autoApplySafeSettings} disabled={pending} onChange={(event) => onChange({ ...draft, autoApplySafeSettings: event.target.checked })} />
+        {t('autoSafe')}
+      </label>
+      {publicRemote && (
+        <label className={css.checkRow}>
+          <input className={css.nativeControl} type="checkbox" checked={draft.publicRemoteWarningAck} disabled={pending} onChange={(event) => onChange({ ...draft, publicRemoteWarningAck: event.target.checked })} />
+          {t('ackPublic')}
+        </label>
+      )}
+      <label className={css.field}>
+        <span className={css.label}>{t('periodic')}</span>
+        <input
+          className={`${css.nativeControl} ${css.numberControl}`}
+          type="number"
+          min={0}
+          max={1440}
+          step={1}
+          value={draft.periodicFetchMinutes}
+          disabled={pending}
+          onChange={(event) => onChange({ ...draft, periodicFetchMinutes: event.target.value })}
+        />
+      </label>
+      <label className={css.field}>
+        <Tooltip label={t('trustedHint')} side="bottom" maxWidth={280}>
+          <span className={css.label}>{t('trustedHosts')}</span>
+        </Tooltip>
+        <TokenInput value={draft.trustedHosts} disabled={pending} ariaLabel={t('trustedHosts')} removeLabel={(token) => t('removeToken', { token })} onChange={(value) => onChange({ ...draft, trustedHosts: value })} />
+      </label>
+      {dirty && <p className={css.notice}>{t('unsavedConfig')}</p>}
+      {errors.map((message) => (
+        <p key={message} className={css.error}>{message}</p>
+      ))}
+      <div className={css.groupActions}>
+        <Button variant="primary" size="md" disabled={saveDisabled} onClick={onSave}>
+          {saving ? t('saving') : t('saveConfig')}
+        </Button>
+      </div>
+    </>
+  )
+}
+
+function ExecDiffReviewModal({
+  open,
+  items,
+  t,
+  onClose,
+  onContinue,
+}: {
+  open: boolean
+  items: PlanItem[]
+  t: TranslateNS<'settings.gitSync'>
+  onClose: () => void
+  onContinue: () => void
+}): ReactNode {
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
+
+  useEffect(() => {
+    if (open) setExpanded(new Set())
+  }, [open])
+
+  const toggle = (id: string) => {
+    setExpanded((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const reviewed = items.length > 0 && items.every((item) => expanded.has(item.id))
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={t('reviewAllDiffs')}
+      closeLabel={t('close')}
+      description={t('execIntro')}
+      contentClassName={css.reviewModalContent}
+      footer={(
+        <div className={css.modalActions}>
+          <Button variant="ghost" size="md" onClick={onClose}>{t('execCancel')}</Button>
+          <Button variant="primary" size="md" disabled={!reviewed} onClick={onContinue}>{t('reviewContinue')}</Button>
+        </div>
+      )}
+    >
+      <div className={css.reviewList}>
+        {items.map((item) => (
+          <DisclosureRow
+            key={item.id}
+            icon={null}
+            title={item.preview?.path ?? item.namespace ?? item.repoRel}
+            open={expanded.has(item.id)}
+            expandable
+            onToggle={() => toggle(item.id)}
+          >
+            {item.preview
+              ? <DiffBlock diffs={[{ path: item.preview.path, oldText: item.preview.oldText, newText: item.preview.newText }]} />
+              : <p className={css.hint}>{t('none')}</p>}
+          </DisclosureRow>
+        ))}
+      </div>
+      <p className={reviewed ? css.savedNotice : css.hint} role="status">
+        {t('reviewCount', { done: expanded.size, total: items.length })}
+      </p>
+      {!reviewed && <p className={css.hint}>{t('reviewRequired')}</p>}
+    </Modal>
+  )
+}
+
+function ItemRow({ item, actions, children, t }: { item: PlanItem; actions?: ReactNode; children?: ReactNode; t: TranslateNS<'settings.gitSync'> }): ReactNode {
   const [open, setOpen] = useState(false)
-  const expandable = Boolean(item.preview)
+  const profile = profileFromRepoRel(item.repoRel)
   return (
     <div>
       <div className={css.row}>
-        <StateDot state={item.relation === 'conflict' ? 'error' : item.relation === 'converged' ? 'done' : 'warning'} />
+        <StateDot state={itemDot(item.relation)} />
         <div className={css.rowBody}>
-          <div className={css.rowName}>{item.id}</div>
-          <div className={css.rowMeta}>{item.relation} · {item.fileClass}{item.applies ? ` · ${item.applies}` : ''}</div>
+          <ItemName item={item} t={t} profile={profile} />
+          <div className={css.rowMeta}>{t(ITEM_RELATION_COPY[item.relation])}</div>
         </div>
-        {actions && <div className={css.rowActions}>{actions}</div>}
+        {(actions || item.preview) && (
+          <div className={css.rowActions}>
+            {actions}
+            {item.preview && (
+              <Tooltip label={t('reviewDiffs')} side="bottom" maxWidth={240}>
+                <Button size="sm" variant="ghost" icon={<IconCodeOutline16 />} aria-label={t('reviewDiffs')} onClick={() => setOpen(true)} />
+              </Tooltip>
+            )}
+          </div>
+        )}
       </div>
-      {expandable && item.preview && (
-        <DisclosureRow
-          icon={null}
-          title={item.preview.path}
-          open={open}
-          expandable
-          onToggle={() => setOpen((value) => !value)}
-        >
+      {children}
+      <Modal
+        open={open}
+        onClose={() => setOpen(false)}
+        title={item.preview?.path ?? item.repoRel}
+        closeLabel={t('close')}
+        contentClassName={css.reviewModalContent}
+      >
+        {item.preview && (
           <DiffBlock diffs={[{ path: item.preview.path, oldText: item.preview.oldText, newText: item.preview.newText }]} />
-        </DisclosureRow>
-      )}
+        )}
+      </Modal>
     </div>
   )
 }
@@ -349,6 +798,7 @@ interface DraftConfig {
   branch: string
   payloadRoot: 'payload' | '.'
   selectedNamespaces: string
+  localOnlyPathsText: string
   web: boolean
   headless: boolean
   includeAgentPresets: boolean
@@ -359,7 +809,77 @@ interface DraftConfig {
   publicRemoteWarningAck: boolean
 }
 
-function fromDraft(draft: DraftConfig): Partial<SyncConfig> {
+function draftFromSync(sync: SyncStatus): DraftConfig {
+  return {
+    remoteUrl: sync.remoteUrl,
+    branch: sync.branch,
+    payloadRoot: sync.payloadRoot,
+    selectedNamespaces: sync.selectedNamespaces.join(', '),
+    localOnlyPathsText: encodeLocalOnlyPaths(sync.localOnlyPaths),
+    web: sync.selectedProfiles.includes('web'),
+    headless: sync.selectedProfiles.includes('headless'),
+    includeAgentPresets: sync.includeAgentPresets,
+    includeHomePatch: sync.includeHomePatch,
+    autoApplySafeSettings: sync.autoApplySafeSettings,
+    periodicFetchMinutes: String(sync.periodicFetchMinutes),
+    trustedHosts: sync.trustedHosts.join(', '),
+    publicRemoteWarningAck: sync.publicRemoteWarningAck,
+  }
+}
+
+function configSignature(sync: SyncStatus): string {
+  return [
+    sync.remoteUrl.trim(),
+    sync.branch.trim(),
+    sync.payloadRoot,
+    sync.selectedNamespaces.map((item) => item.trim()).filter(Boolean).join(','),
+    encodeLocalOnlyPaths(sync.localOnlyPaths),
+    [...sync.selectedProfiles].sort().join(','),
+    String(sync.includeAgentPresets),
+    String(sync.includeHomePatch),
+    String(sync.autoApplySafeSettings),
+    String(sync.periodicFetchMinutes),
+    sync.trustedHosts.map((item) => item.trim()).filter(Boolean).join(','),
+    String(sync.publicRemoteWarningAck),
+  ].join('\0')
+}
+
+function draftSignature(draft: DraftConfig): string {
+  const profiles = [draft.web ? 'web' : '', draft.headless ? 'headless' : ''].filter(Boolean).sort()
+  return [
+    draft.remoteUrl.trim(),
+    draft.branch.trim(),
+    draft.payloadRoot,
+    draft.selectedNamespaces.split(',').map((item) => item.trim()).filter(Boolean).join(','),
+    draft.localOnlyPathsText.trim(),
+    profiles.join(','),
+    String(draft.includeAgentPresets),
+    String(draft.includeHomePatch),
+    String(draft.autoApplySafeSettings),
+    String(Number(draft.periodicFetchMinutes) || 0),
+    draft.trustedHosts.split(',').map((item) => item.trim()).filter(Boolean).join(','),
+    String(draft.publicRemoteWarningAck),
+  ].join('\0')
+}
+
+function ItemName({ item, t, profile }: { item: PlanItem; t: TranslateNS<'settings.gitSync'>; profile?: string }): ReactNode {
+  const name = item.namespace ?? item.repoRel
+  const hint = item.installRequired && profile
+    ? t('willInstall', { profile })
+    : item.restartRequired
+      ? t('willRestart')
+      : undefined
+  if (!hint) return <div className={css.rowName}>{name}</div>
+  return (
+    <Tooltip label={hint} side="bottom" maxWidth={280}>
+      <div className={css.rowName}>{name}</div>
+    </Tooltip>
+  )
+}
+
+function fromDraft(draft: DraftConfig, t: TranslateNS<'settings.gitSync'>): Partial<SyncConfig> {
+  const localOnlyPaths = parseLocalOnlyPaths(draft.localOnlyPathsText)
+  if (localOnlyPaths === null) throw new Error(t('localOnlyInvalid'))
   const profiles: Array<'web' | 'headless'> = []
   if (draft.web) profiles.push('web')
   if (draft.headless) profiles.push('headless')
@@ -368,6 +888,7 @@ function fromDraft(draft: DraftConfig): Partial<SyncConfig> {
     branch: draft.branch.trim() || 'main',
     payloadRoot: draft.payloadRoot,
     selectedNamespaces: draft.selectedNamespaces.split(',').map((item) => item.trim()).filter(Boolean),
+    localOnlyPaths,
     selectedProfiles: profiles,
     includeAgentPresets: draft.includeAgentPresets,
     includeHomePatch: draft.includeHomePatch,
@@ -376,4 +897,72 @@ function fromDraft(draft: DraftConfig): Partial<SyncConfig> {
     trustedHosts: draft.trustedHosts.split(',').map((item) => item.trim()).filter(Boolean),
     publicRemoteWarningAck: draft.publicRemoteWarningAck,
   }
+}
+
+function unquoteYamlScalar(value: string): string {
+  const text = value.trim()
+  if (text.length >= 2 && ((text.startsWith('\"') && text.endsWith('\"')) || (text.startsWith("'") && text.endsWith("'")))) {
+    return text.slice(1, -1)
+  }
+  return text
+}
+
+function encodeLocalOnlyPaths(paths: Record<string, string[]>): string {
+  const namespaces = Object.keys(paths).sort()
+  return namespaces.map((ns) => {
+    const entries = [...(paths[ns] ?? [])]
+    if (entries.length === 0) return `${ns}: []`
+    return `${ns}:\n${entries.map((path) => `  - ${path}`).join('\n')}`
+  }).join('\n')
+}
+
+function parseLocalOnlyPaths(text: string): Record<string, string[]> | null {
+  if (text.trim() === '') return {}
+  const result: Record<string, string[]> = {}
+  let current: string | null = null
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (line === '') continue
+    const emptyList = /^([^:]+):\s*\[\]$/.exec(line)
+    if (emptyList) {
+      const ns = unquoteYamlScalar(emptyList[1] ?? '')
+      if (!ns) return null
+      result[ns] = []
+      current = null
+      continue
+    }
+    const namespace = /^([^:]+):$/.exec(line)
+    if (namespace) {
+      const ns = unquoteYamlScalar(namespace[1] ?? '')
+      if (!ns) return null
+      result[ns] = []
+      current = ns
+      continue
+    }
+    if (current) {
+      const item = /^-\s*(.+)$/.exec(line)
+      if (item?.[1]) {
+        result[current]?.push(unquoteYamlScalar(item[1]))
+        continue
+      }
+      return null
+    }
+    return null
+  }
+  return result
+}
+
+function draftValidationErrors(draft: DraftConfig, t: TranslateNS<'settings.gitSync'>): string[] {
+  const errors: string[] = []
+  if (/^https?:\/\/[^/\s]+@/i.test(draft.remoteUrl.trim())) {
+    errors.push(t('remoteInvalidUserinfo'))
+  }
+  const periodic = Number(draft.periodicFetchMinutes)
+  if (!Number.isInteger(periodic) || periodic < 0 || periodic > 1440) {
+    errors.push(t('periodicInvalid'))
+  }
+  if (parseLocalOnlyPaths(draft.localOnlyPathsText) === null) {
+    errors.push(t('localOnlyInvalid'))
+  }
+  return errors
 }

@@ -135,6 +135,7 @@ export function decodeSettingsDocument(text: string | undefined): SettingsDocume
 export function captureNamespaces(
   config: SyncConfig,
   descriptors: readonly SettingsDescriptor[],
+  preserve: Record<string, NamespaceSlice> = {},
 ): { document: SettingsDocument; pending: string[]; views: DescriptorView[] } {
   const byNs = descriptorsByNs(descriptors)
   const namespaces: Record<string, NamespaceSlice> = {}
@@ -146,6 +147,8 @@ export function captureNamespaces(
     views.push(view)
     if (!view.registered) {
       pending.push(ns)
+      // Keep the repo slice so a push from a machine missing that plugin cannot delete it.
+      if (preserve[ns]) namespaces[ns] = cloneJson(preserve[ns]) as NamespaceSlice
       continue
     }
     namespaces[ns] = {

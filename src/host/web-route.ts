@@ -7,6 +7,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { API_PREFIX, REQUEST_HEADER, REQUEST_HEADER_VALUE, type ApiResult, type ConflictDecision } from '../shared/types.ts'
 import { SyncError, messageOf } from '../shared/errors.ts'
 import { isTrustedApiRequest } from './trust.ts'
+import { exitSoon, scheduleProcessRelaunch } from './relaunch.ts'
 import type { SyncService } from './sync-service.ts'
 
 const MAX_BODY = 256 * 1024
@@ -63,6 +64,10 @@ async function handle(
     const body = method === 'GET' ? undefined : await readBody(req)
     const value = await dispatch(service, method, path, body)
     writeJson(res, 200, { ok: true, value } satisfies ApiResult<unknown>)
+    if (service.takeRelaunch()) {
+      scheduleProcessRelaunch()
+      exitSoon()
+    }
   } catch (error) {
     const sync = error instanceof SyncError ? error : new SyncError('internal', messageOf(error))
     writeJson(res, sync.status, { ok: false, error: { code: sync.code, message: sync.message } } satisfies ApiResult<never>)

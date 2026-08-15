@@ -52,6 +52,9 @@ export async function git(ctx: GitContext, args: string[], options?: { allowFail
     if (detail.includes('index.lock')) {
       throw new SyncError('git', 'git index is locked; retry after the other git process exits (never delete index.lock blindly)')
     }
+    if (/pathspec '.+' did not match any files/.test(detail)) {
+      throw new SyncError('git', 'sidecar checkout is missing a file the push list expected; retry Check, then Push')
+    }
     throw new SyncError('git', `git ${args.join(' ')} failed: ${truncate(detail, 800)}`)
   }
 }
@@ -65,15 +68,19 @@ export async function repoExists(repo: string): Promise<boolean> {
   }
 }
 
+export async function ensureHygieneFiles(ctx: GitContext): Promise<void> {
+  await writePrivate(join(ctx.repo, '.gitattributes'), '* text=auto eol=lf\n')
+  await writePrivate(join(ctx.repo, '.gitignore'), `${DENY_GITIGNORE.join('\n')}\n`)
+}
+
 export async function configureRepo(ctx: GitContext): Promise<void> {
   if (!(await repoExists(ctx.repo))) await git(ctx, ['init', '-b', 'main'])
   await git(ctx, ['config', 'user.name', ctx.identityName])
   await git(ctx, ['config', 'user.email', ctx.identityEmail])
   await git(ctx, ['config', 'core.autocrlf', 'false'])
   await git(ctx, ['config', 'core.hooksPath', ctx.hooksEmpty])
-  await writePrivate(join(ctx.repo, '.gitattributes'), '* text=auto eol=lf\n')
-  await writePrivate(join(ctx.repo, '.gitignore'), `${DENY_GITIGNORE.join('\n')}\n`)
-  await git(ctx, ['add', '--', '.gitattributes', '.gitignore'])
+  await ensureHygieneFiles(ctx)
+  await addPaths(ctx, ['.gitattributes', '.gitignore'])
   const status = await git(ctx, ['status', '--porcelain=v1'])
   if (status.stdout.trim() !== '') {
     await git(ctx, ['commit', '-m', 'dsh-sync: initialize sidecar hygiene'])
@@ -156,6 +163,12 @@ export async function resetHard(ctx: GitContext, rev: string): Promise<void> {
   await git(ctx, ['reset', '--hard', rev])
 }
 
+/** Reset tracked files and drop leftover capture debris. The sidecar is plugin-owned. */
+export async function resetClean(ctx: GitContext, rev: string): Promise<void> {
+  await resetHard(ctx, rev)
+  await git(ctx, ['clean', '-fd'])
+}
+
 export async function checkoutBranch(ctx: GitContext, branch: string): Promise<void> {
   const local = await git(ctx, ['show-ref', '--verify', `refs/heads/${branch}`], { allowFail: true })
   if (local.stdout.trim() === '') {
@@ -169,7 +182,20 @@ export async function checkoutBranch(ctx: GitContext, branch: string): Promise<v
 
 export async function addPaths(ctx: GitContext, paths: readonly string[]): Promise<void> {
   if (paths.length === 0) return
-  await git(ctx, ['add', '--', ...paths])
+  const staged: string[] = []
+  for (const path of paths) {
+    try {
+      await access(join(ctx.repo, path))
+      staged.push(path)
+      continue
+    } catch {
+      /* missing on disk — stage only if git already tracks it (deletion). */
+    }
+    const tracked = await git(ctx, ['ls-files', '--', path], { allowFail: true })
+    if (tracked.stdout.trim() !== '') staged.push(path)
+  }
+  if (staged.length === 0) return
+  await git(ctx, ['add', '--', ...staged])
 }
 
 export async function commit(ctx: GitContext, message: string): Promise<string | null> {

@@ -1,5 +1,5 @@
 /** Shared wire + engine vocabulary. Host and client import this; no Node APIs. */
-export declare const PLUGIN_ID = "@zhenhuanglab/dsh-sync";
+export declare const PLUGIN_ID = "dsh-sync";
 export declare const PLUGIN_SHORT_ID = "dsh-sync";
 export declare const API_PREFIX = "/dsh-sync/api/v1";
 export declare const REQUEST_HEADER = "x-dsh-sync-request";
@@ -7,7 +7,7 @@ export declare const REQUEST_HEADER_VALUE = "1";
 export declare const SCHEMA_VERSION: 1;
 export declare const DSH_COMPAT = "0.1.0-rc.6";
 export declare const SIDECAR_DIR = ".dsh-sync";
-export declare const SELF_PACKAGE = "@zhenhuanglab/dsh-sync";
+export declare const SELF_PACKAGE = "dsh-sync";
 export type PayloadRoot = 'payload' | '.';
 export type FileClass = 'safe-live' | 'restart' | 'executable';
 export type ItemKind = 'settings-namespace' | 'raw-file';
@@ -44,6 +44,13 @@ export interface LastOperation {
     finishedAt?: string;
     error?: string;
 }
+export interface ConflictResolution {
+    id: string;
+    decision: ConflictDecision;
+    hashBase?: string;
+    hashLocal?: string;
+    hashRemote?: string;
+}
 export interface SyncState {
     schemaVersion: typeof SCHEMA_VERSION;
     device: DeviceIdentity;
@@ -54,6 +61,8 @@ export interface SyncState {
     lastOperation: LastOperation | null;
     dshVersion: string;
     pendingPlanId: string | null;
+    /** Whole-item conflict picks. Invalidated when any side hash changes. */
+    resolutions: ConflictResolution[];
 }
 export interface LogicalItem {
     id: string;
@@ -70,6 +79,9 @@ export interface SettingsPathOp {
     op: 'set' | 'unset';
     path: readonly string[];
     value?: unknown;
+}
+export interface PlanItemConflict {
+    path: string[];
 }
 export interface PlanItem {
     id: string;
@@ -93,6 +105,8 @@ export interface PlanItem {
         oldText: string | null;
         newText: string;
     };
+    /** Settings-map conflict paths; present only for path-level decisions. */
+    conflicts?: PlanItemConflict[];
 }
 export interface SettingsApplySpec {
     ns: string;
@@ -125,6 +139,12 @@ export interface DoctorReport {
         severity: 'info' | 'warn' | 'error';
     }>;
 }
+export interface SyncLockStatus {
+    held: boolean;
+    stale: boolean;
+    host?: string;
+    pid?: number;
+}
 export interface SyncStatus {
     configured: boolean;
     writable: boolean;
@@ -146,6 +166,9 @@ export interface SyncStatus {
     conflictCount: number;
     restartRequired: boolean;
     installRequired: boolean;
+    /** Profiles whose package.json was applied this process and still need `dsh plugin --profile <name> install`. */
+    installProfiles: string[];
+    relaunching: boolean;
     recoveryRequired: boolean;
     selectedNamespaces: string[];
     selectedProfiles: Array<'web' | 'headless'>;
@@ -154,6 +177,8 @@ export interface SyncStatus {
     autoApplySafeSettings: boolean;
     periodicFetchMinutes: number;
     trustedHosts: string[];
+    localOnlyPaths: Record<string, string[]>;
+    lock: SyncLockStatus;
     error?: string;
 }
 export interface ApiOk<T> {
@@ -172,4 +197,5 @@ export declare const DEFAULT_NAMESPACES: readonly ["llm-pi-ai", "agent-default-m
 export declare const DEFAULT_PROFILES: readonly ["web", "headless"];
 export declare function defaultConfig(): SyncConfig;
 export declare function defaultState(device: DeviceIdentity, dshVersion: string): SyncState;
+export declare function profileFromRepoRel(repoRel: string): string | undefined;
 //# sourceMappingURL=types.d.ts.map

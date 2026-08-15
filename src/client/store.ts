@@ -32,6 +32,10 @@ export class GitSyncStore {
     })
   }
 
+  async retry(): Promise<void> {
+    return this.load()
+  }
+
   async load(): Promise<void> {
     const gen = ++this.generation
     this.store.update((draft) => {

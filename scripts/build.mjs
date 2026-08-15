@@ -15,7 +15,7 @@ mkdirSync(new URL('../lib', import.meta.url), { recursive: true })
 
 execFileSync('npx', ['tsc', '-p', 'tsconfig.json'], { cwd: root, stdio: 'inherit' })
 
-const PLUGIN_ID = '@zhenhuanglab/dsh-sync'
+const PLUGIN_ID = 'dsh-sync'
 
 const cssModules = {
   name: 'dsh-css-modules',

@@ -1,6 +1,6 @@
 /** Shared wire + engine vocabulary. Host and client import this; no Node APIs. */
 
-export const PLUGIN_ID = '@zhenhuanglab/dsh-sync'
+export const PLUGIN_ID = 'dsh-sync'
 export const PLUGIN_SHORT_ID = 'dsh-sync'
 export const API_PREFIX = '/dsh-sync/api/v1'
 export const REQUEST_HEADER = 'x-dsh-sync-request'
@@ -8,7 +8,7 @@ export const REQUEST_HEADER_VALUE = '1'
 export const SCHEMA_VERSION = 1 as const
 export const DSH_COMPAT = '0.1.0-rc.6'
 export const SIDECAR_DIR = '.dsh-sync'
-export const SELF_PACKAGE = '@zhenhuanglab/dsh-sync'
+export const SELF_PACKAGE = 'dsh-sync'
 
 export type PayloadRoot = 'payload' | '.'
 
@@ -79,6 +79,14 @@ export interface LastOperation {
   error?: string
 }
 
+export interface ConflictResolution {
+  id: string
+  decision: ConflictDecision
+  hashBase?: string
+  hashLocal?: string
+  hashRemote?: string
+}
+
 export interface SyncState {
   schemaVersion: typeof SCHEMA_VERSION
   device: DeviceIdentity
@@ -89,6 +97,8 @@ export interface SyncState {
   lastOperation: LastOperation | null
   dshVersion: string
   pendingPlanId: string | null
+  /** Whole-item conflict picks. Invalidated when any side hash changes. */
+  resolutions: ConflictResolution[]
 }
 
 export interface LogicalItem {
@@ -109,6 +119,10 @@ export interface SettingsPathOp {
   value?: unknown
 }
 
+export interface PlanItemConflict {
+  path: string[]
+}
+
 export interface PlanItem {
   id: string
   kind: ItemKind
@@ -127,6 +141,8 @@ export interface PlanItem {
   installRequired?: boolean
   /** Redacted unified preview; never contains secret values. */
   preview?: { path: string; oldText: string | null; newText: string }
+  /** Settings-map conflict paths; present only for path-level decisions. */
+  conflicts?: PlanItemConflict[]
 }
 
 export interface SettingsApplySpec {
@@ -160,6 +176,13 @@ export interface DoctorReport {
   issues: Array<{ code: string; message: string; severity: 'info' | 'warn' | 'error' }>
 }
 
+export interface SyncLockStatus {
+  held: boolean
+  stale: boolean
+  host?: string
+  pid?: number
+}
+
 export interface SyncStatus {
   configured: boolean
   writable: boolean
@@ -181,6 +204,9 @@ export interface SyncStatus {
   conflictCount: number
   restartRequired: boolean
   installRequired: boolean
+  /** Profiles whose package.json was applied this process and still need `dsh plugin --profile <name> install`. */
+  installProfiles: string[]
+  relaunching: boolean
   recoveryRequired: boolean
   selectedNamespaces: string[]
   selectedProfiles: Array<'web' | 'headless'>
@@ -189,6 +215,8 @@ export interface SyncStatus {
   autoApplySafeSettings: boolean
   periodicFetchMinutes: number
   trustedHosts: string[]
+  localOnlyPaths: Record<string, string[]>
+  lock: SyncLockStatus
   error?: string
 }
 
@@ -236,5 +264,11 @@ export function defaultState(device: DeviceIdentity, dshVersion: string): SyncSt
     lastOperation: null,
     dshVersion,
     pendingPlanId: null,
+    resolutions: [],
   }
+}
+
+export function profileFromRepoRel(repoRel: string): string | undefined {
+  const match = /^profiles\/([^/]+)\//.exec(repoRel)
+  return match?.[1]
 }

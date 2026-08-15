@@ -36,4 +36,18 @@ describe('operation lock', () => {
     const lock = new ProcessLock(path, 200)
     await expect(lock.withLock(async () => 'nope')).rejects.toBeInstanceOf(SyncError)
   })
+
+  it('breaks a stale local lock when recovery explicitly asks for it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-sync-stale-recover-'))
+    const path = join(dir, 'operation.lock')
+    await writeFile(path, JSON.stringify({
+      pid: 999999,
+      host: (await import('node:os')).hostname(),
+      startedAt: new Date().toISOString(),
+      processStart: 'other',
+    }))
+    const lock = new ProcessLock(path, 200)
+    await expect(lock.withLock(async () => 'recovered', { breakStale: true })).resolves.toBe('recovered')
+    await expect(lock.read()).resolves.toBeUndefined()
+  })
 })

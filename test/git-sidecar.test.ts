@@ -28,8 +28,8 @@ describe('git sidecar helpers', () => {
   })
 
   it('ignores this plugin when computing install/restart gates', () => {
-    const local = JSON.stringify({ dependencies: { '@zhenhuanglab/dsh-sync': '0.1.0', foo: '1' } })
-    const remote = JSON.stringify({ dependencies: { '@zhenhuanglab/dsh-sync': '0.2.0', foo: '1' } })
+    const local = JSON.stringify({ dependencies: { 'dsh-sync': '0.1.0', foo: '1' } })
+    const remote = JSON.stringify({ dependencies: { 'dsh-sync': '0.2.0', foo: '1' } })
     expect(packageDepDelta(local, remote)).toEqual({ install: false, restart: false })
     const changed = JSON.stringify({ dependencies: { foo: '2' } })
     expect(packageDepDelta(local, changed).install).toBe(true)

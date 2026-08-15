@@ -18,6 +18,10 @@ export declare class SyncService {
     private cachedPlan?;
     private timer?;
     private readonly ctx?;
+    /** Post-apply follow-up for this process only. Planning never sets these. */
+    private followUp;
+    private relaunchAfterReply;
+    private relaunchScheduled;
     constructor(options?: SyncServiceOptions);
     on(listener: (event: string, payload: unknown) => void): () => void;
     private emit;
@@ -25,6 +29,7 @@ export declare class SyncService {
     stop(): void;
     config(): Promise<SyncConfig>;
     state(): Promise<SyncState>;
+    private lockStatus;
     putConfig(patch: Partial<SyncConfig>): Promise<SyncConfig>;
     status(): Promise<SyncStatus>;
     plan(): Promise<SyncPlan | undefined>;
@@ -49,6 +54,8 @@ export declare class SyncService {
     private patchCachedSettings;
     private applySettingsPlan;
     private applyRawPlan;
+    takeRelaunch(): boolean;
+    private installAppliedProfiles;
     private restoreJournal;
     private commitAndPush;
 }

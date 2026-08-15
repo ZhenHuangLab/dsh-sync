@@ -14,6 +14,14 @@ export interface LockMeta {
   processStart: string
 }
 
+export interface LockAcquireOptions {
+  /**
+   * Recovery-only escape hatch. Ordinary operations never delete a stale
+   * lock; recover may delete it after an explicit doctor/recover request.
+   */
+  breakStale?: boolean
+}
+
 const RETRY_INITIAL_MS = 50
 const RETRY_MAX_MS = 400
 const DEFAULT_TIMEOUT_MS = 120_000
@@ -32,8 +40,8 @@ export class ProcessLock {
     return run
   }
 
-  async withLock<T>(operation: () => Promise<T>): Promise<T> {
-    return this.enqueue(() => this.hold(operation))
+  async withLock<T>(operation: () => Promise<T>, options: LockAcquireOptions = {}): Promise<T> {
+    return this.enqueue(() => this.hold(operation, options))
   }
 
   async read(): Promise<LockMeta | undefined> {
@@ -45,7 +53,7 @@ export class ProcessLock {
     }
   }
 
-  private async hold<T>(operation: () => Promise<T>): Promise<T> {
+  private async hold<T>(operation: () => Promise<T>, options: LockAcquireOptions): Promise<T> {
     const deadline = Date.now() + this.timeoutMs
     let delay = RETRY_INITIAL_MS
     const meta: LockMeta = {
@@ -62,6 +70,10 @@ export class ProcessLock {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
         const existing = await this.read()
         if (existing && existing.host === hostname() && !pidAlive(existing.pid)) {
+          if (options.breakStale) {
+            await this.removeStale(existing)
+            continue
+          }
           throw new SyncError(
             'lock',
             `stale operation lock at ${this.lockPath} (pid ${existing.pid} is not running). Run /sync doctor then /sync recover.`,
@@ -81,6 +93,17 @@ export class ProcessLock {
       await rm(this.lockPath, { force: true })
     }
   }
+
+  private async removeStale(seen: LockMeta): Promise<void> {
+    const current = await this.read()
+    if (!current) return
+    if (current.host !== hostname() || !sameOwner(current, seen) || pidAlive(current.pid)) return
+    await rm(this.lockPath, { force: true })
+  }
+}
+
+function sameOwner(left: LockMeta, right: LockMeta): boolean {
+  return left.pid === right.pid && left.processStart === right.processStart
 }
 
 export function pidAlive(pid: number): boolean {
