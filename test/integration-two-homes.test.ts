@@ -32,7 +32,7 @@ describe('two homes against one bare remote', () => {
       payloadRoot: 'payload',
       selectedNamespaces: [],
       selectedProfiles: ['web'],
-      includeAgentPresets: false,
+      selectedAgentPresets: [],
       includeHomePatch: false,
     })
     await b.putConfig({
@@ -41,7 +41,7 @@ describe('two homes against one bare remote', () => {
       payloadRoot: 'payload',
       selectedNamespaces: [],
       selectedProfiles: ['web'],
-      includeAgentPresets: false,
+      selectedAgentPresets: [],
       includeHomePatch: false,
     })
 

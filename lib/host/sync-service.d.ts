@@ -36,6 +36,7 @@ export declare class SyncService {
     check(): Promise<SyncPlan>;
     applySettings(selection?: ApplySelection): Promise<SyncPlan>;
     approveExecutable(selection: ApplySelection): Promise<SyncPlan>;
+    restoreLocal(selection: ApplySelection): Promise<SyncPlan>;
     push(): Promise<SyncPlan>;
     pull(): Promise<SyncPlan>;
     resolve(id: string, decision: ConflictDecision, path?: string[], excluded?: readonly string[]): Promise<SyncPlan>;

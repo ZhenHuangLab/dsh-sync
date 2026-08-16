@@ -49,7 +49,7 @@ describe('push hygiene', () => {
       payloadRoot: '.',
       selectedNamespaces: [],
       selectedProfiles: ['web'],
-      includeAgentPresets: false,
+      selectedAgentPresets: [],
       includeHomePatch: false,
     })
     const plan = await service.check()
@@ -78,7 +78,7 @@ describe('push hygiene', () => {
       payloadRoot: '.',
       selectedNamespaces: [],
       selectedProfiles: ['web'],
-      includeAgentPresets: false,
+      selectedAgentPresets: [],
       includeHomePatch: false,
     })
     await service.check()

@@ -23,9 +23,12 @@ export interface SyncConfig {
     selectedNamespaces: string[];
     /** Namespace → dotted path prefixes that stay on this machine. */
     localOnlyPaths: Record<string, string[]>;
+    /** Raw repo-relative paths ignored by sync while remaining unchanged locally. */
+    localOnlyFiles: string[];
     selectedProfiles: Array<'web' | 'headless'>;
     includeHomePatch: boolean;
-    includeAgentPresets: boolean;
+    /** User preset IDs whose complete directories are synchronized. */
+    selectedAgentPresets: string[];
     autoApplySafeSettings: boolean;
     periodicFetchMinutes: number;
     trustedHosts: string[];
@@ -194,11 +197,12 @@ export interface SyncStatus {
     selectedNamespaces: string[];
     selectedProfiles: Array<'web' | 'headless'>;
     includeHomePatch: boolean;
-    includeAgentPresets: boolean;
+    selectedAgentPresets: string[];
     autoApplySafeSettings: boolean;
     periodicFetchMinutes: number;
     trustedHosts: string[];
     localOnlyPaths: Record<string, string[]>;
+    localOnlyFiles: string[];
     lock: SyncLockStatus;
     error?: string;
 }
@@ -214,7 +218,7 @@ export interface ApiErr {
     };
 }
 export type ApiResult<T> = ApiOk<T> | ApiErr;
-export declare const DEFAULT_NAMESPACES: readonly ["llm-pi-ai", "agent-default-model"];
+export declare const DEFAULT_NAMESPACES: readonly ["llm-pi-ai", "agent-default-model", "agent-presets"];
 export declare const DEFAULT_PROFILES: readonly ["web", "headless"];
 export declare function defaultConfig(): SyncConfig;
 export declare function defaultState(device: DeviceIdentity, dshVersion: string): SyncState;

@@ -89,6 +89,11 @@ async function dispatch(service: SyncService, method: string, path: string, body
     if (!selection) throw new SyncError('bad-request', 'executable apply requires a reviewed selection')
     return service.approveExecutable(selection)
   }
+  if (method === 'POST' && path === '/restore-local') {
+    const selection = parseSelection(body)
+    if (!selection) throw new SyncError('bad-request', 'restore local requires a reviewed selection')
+    return service.restoreLocal(selection)
+  }
   if (method === 'POST' && path === '/push') return service.push()
   if (method === 'POST' && path === '/pull') return service.pull()
   if (method === 'POST' && path === '/resolve') {

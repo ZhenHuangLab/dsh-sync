@@ -17,12 +17,13 @@ describe('policy allowlist', () => {
         selectedNamespaces: ['llm-pi-ai'],
         selectedProfiles: ['web'],
         includeHomePatch: false,
-        includeAgentPresets: true,
+        selectedAgentPresets: ['anchored-standard'],
       },
-      home: '/tmp/dsh-home',
       joinHome: (...parts) => ['/tmp/dsh-home', ...parts].join('/'),
-      userPresetIds: ['anchored-standard'],
-      registeredNamespaces: new Set(['llm-pi-ai']),
+      userPresetFiles: [
+        { presetId: 'anchored-standard', rel: 'agent.cordis.yml' },
+        { presetId: 'anchored-standard', rel: 'instruction-hint.mjs' },
+      ],
     })
     const ids = items.map((item) => item.id)
     expect(ids).toContain(settingsItemId('llm-pi-ai'))
@@ -30,6 +31,7 @@ describe('policy allowlist', () => {
     expect(ids).not.toContain('file:profiles/headless/package.json')
     expect(ids).not.toContain('file:home/cordis.patch.yml')
     expect(ids).toContain('file:agent-presets/anchored-standard/agent.cordis.yml')
+    expect(ids).toContain('file:agent-presets/anchored-standard/instruction-hint.mjs')
     expect(items.every((item) => !item.liveAbs?.includes('node_modules'))).toBe(true)
   })
 

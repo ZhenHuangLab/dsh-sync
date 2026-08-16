@@ -34,7 +34,6 @@ export declare const RAW_FILE_SPECS: readonly [{
     readonly profile: undefined;
     readonly fileClass: "executable";
 }];
-export declare const PRESET_FILES: readonly ["preset.yml", "agent.cordis.yml", "tool-bootstrap.mjs"];
 export declare function settingsItemId(ns: string): string;
 export declare function settingsRepoRel(): string;
 export declare function assertSafeSegment(segment: string, label: string): void;
@@ -42,12 +41,14 @@ export declare function assertPosixRel(rel: string, label?: string): string;
 export declare function payloadJoin(payloadRoot: PayloadRoot, repoRel: string): string;
 export declare function rejectCaseCollisions(paths: readonly string[]): void;
 export declare function isDeniedName(name: string): boolean;
+export interface UserPresetFile {
+    presetId: string;
+    rel: string;
+}
 export interface InventoryInput {
     config: SyncConfig;
-    home: string;
     joinHome: (...parts: string[]) => string;
-    userPresetIds: readonly string[];
-    registeredNamespaces: ReadonlySet<string>;
+    userPresetFiles: readonly UserPresetFile[];
 }
 export declare function enumerateLogicalItems(input: InventoryInput): LogicalItem[];
 export declare function fileClassOf(item: LogicalItem): FileClass;

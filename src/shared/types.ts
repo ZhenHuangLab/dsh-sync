@@ -55,9 +55,12 @@ export interface SyncConfig {
   selectedNamespaces: string[]
   /** Namespace → dotted path prefixes that stay on this machine. */
   localOnlyPaths: Record<string, string[]>
+  /** Raw repo-relative paths ignored by sync while remaining unchanged locally. */
+  localOnlyFiles: string[]
   selectedProfiles: Array<'web' | 'headless'>
   includeHomePatch: boolean
-  includeAgentPresets: boolean
+  /** User preset IDs whose complete directories are synchronized. */
+  selectedAgentPresets: string[]
   autoApplySafeSettings: boolean
   periodicFetchMinutes: number
   trustedHosts: string[]
@@ -230,11 +233,12 @@ export interface SyncStatus {
   selectedNamespaces: string[]
   selectedProfiles: Array<'web' | 'headless'>
   includeHomePatch: boolean
-  includeAgentPresets: boolean
+  selectedAgentPresets: string[]
   autoApplySafeSettings: boolean
   periodicFetchMinutes: number
   trustedHosts: string[]
   localOnlyPaths: Record<string, string[]>
+  localOnlyFiles: string[]
   lock: SyncLockStatus
   error?: string
 }
@@ -251,7 +255,7 @@ export interface ApiErr {
 
 export type ApiResult<T> = ApiOk<T> | ApiErr
 
-export const DEFAULT_NAMESPACES = ['llm-pi-ai', 'agent-default-model'] as const
+export const DEFAULT_NAMESPACES = ['llm-pi-ai', 'agent-default-model', 'agent-presets'] as const
 export const DEFAULT_PROFILES = ['web', 'headless'] as const
 
 export function defaultConfig(): SyncConfig {
@@ -262,9 +266,10 @@ export function defaultConfig(): SyncConfig {
     payloadRoot: 'payload',
     selectedNamespaces: [...DEFAULT_NAMESPACES],
     localOnlyPaths: {},
+    localOnlyFiles: [],
     selectedProfiles: [...DEFAULT_PROFILES],
     includeHomePatch: false,
-    includeAgentPresets: true,
+    selectedAgentPresets: [],
     autoApplySafeSettings: false,
     periodicFetchMinutes: 0,
     trustedHosts: [],

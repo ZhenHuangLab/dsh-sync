@@ -70,7 +70,7 @@ Git authentication uses your existing Git environment. dsh-sync does not store G
 
 ### Selective configuration sync
 
-Only the settings namespaces and files you explicitly select are included. Credentials, sessions, storage, generated files, dependencies, and system presets stay outside the sync payload.
+Only the settings namespaces, profiles, patches, and user preset IDs you explicitly select are included. Selected user preset directories are synchronized recursively, including their imported `.mjs` modules. Exact files can be marked **local only** so they stay unchanged on one machine and disappear from the sync plan. Credentials, sessions, storage, dependencies, and system presets stay outside the sync payload.
 
 ### Secret-aware settings
 
@@ -84,7 +84,7 @@ Each changed line can be toggled before applying:
 - Disable a removed line to keep the local line.
 - Keep the rest of the file selected and apply only the changes you want.
 
-Unselected changes remain available for the next review.
+Unselected incoming changes remain available for the next review. Items under **Local changes (not pushed)** can also be opened and restored fully or partially from Git when you do not want to publish a local edit.
 
 ### Executable-change confirmation
 
@@ -96,7 +96,7 @@ When local and remote values both changed, dsh-sync shows the conflict. You can 
 
 ### Safe recovery
 
-Live files are backed up before replacement. If an apply is interrupted or verification fails, the recovery action can restore the previous files.
+Live files are backed up before replacement. If an apply is interrupted or verification fails, **Repair interrupted write** restores the previous files.
 
 ### Sidecar Git workflow
 
@@ -104,7 +104,7 @@ The sync repository is kept separate from live DSH files. Fetching remote change
 
 ### Web UI and commands
 
-The Web plugin adds **Settings → Git Sync** with status, planning, per-line review, conflict decisions, and recovery controls. The `/sync` command provides the same core workflow from a session.
+The Web plugin adds **Settings → Git Sync** with Compare, per-line review, conflict decisions, outgoing rollback, Inspect, and Repair controls. The `/sync` command provides the same core workflow from a session.
 
 ## What gets synced
 
@@ -113,11 +113,11 @@ The Web plugin adds **Settings → Git Sync** with status, planning, per-line re
 | Selected settings namespaces | Applied directly after review |
 | Web and headless profile manifests | Applied with restart guidance |
 | Profile and home patches | Require executable-change confirmation |
-| User-created agent presets | Require executable-change confirmation |
+| Explicitly selected user agent preset directories | Synchronized recursively; require executable-change confirmation |
 
 Never synchronized: credentials, sessions, storage, `node_modules`, generated profile files, `.dsh-sync`, `.env*`, system presets, symlinks, or gitlinks.
 
-`baseURL` remains portable by default. Add it to local-only paths if an endpoint should stay on one machine.
+`baseURL` remains portable by default. Add it to local-only setting paths if an endpoint should stay on one machine. Add a repo-relative file such as `profiles/web/package.json` to **Files kept local** when that machine's plugin list should not be synchronized.
 
 ## Commands
 

@@ -35,8 +35,6 @@ export const RAW_FILE_SPECS = [
   { id: 'file:home/cordis.patch.yml', repoRel: 'home/cordis.patch.yml', liveRel: 'cordis.patch.yml', profile: undefined, fileClass: 'executable' as const },
 ] as const
 
-export const PRESET_FILES = ['preset.yml', 'agent.cordis.yml', 'tool-bootstrap.mjs'] as const
-
 export function settingsItemId(ns: string): string {
   return `settings:${ns}`
 }
@@ -98,16 +96,20 @@ export function isDeniedName(name: string): boolean {
   return false
 }
 
+export interface UserPresetFile {
+  presetId: string
+  rel: string
+}
+
 export interface InventoryInput {
   config: SyncConfig
-  home: string
   joinHome: (...parts: string[]) => string
-  userPresetIds: readonly string[]
-  registeredNamespaces: ReadonlySet<string>
+  userPresetFiles: readonly UserPresetFile[]
 }
 
 export function enumerateLogicalItems(input: InventoryInput): LogicalItem[] {
   const items: LogicalItem[] = []
+  const localOnlyFiles = new Set(input.config.localOnlyFiles)
   for (const ns of input.config.selectedNamespaces) {
     if (!SETTINGS_NS.test(ns)) {
       throw new SyncError('validation', `invalid settings namespace: ${ns}`)
@@ -125,6 +127,7 @@ export function enumerateLogicalItems(input: InventoryInput): LogicalItem[] {
   for (const spec of RAW_FILE_SPECS) {
     if (spec.id === 'file:home/cordis.patch.yml' && !input.config.includeHomePatch) continue
     if (spec.profile && !input.config.selectedProfiles.includes(spec.profile)) continue
+    if (localOnlyFiles.has(spec.repoRel)) continue
     items.push({
       id: spec.id,
       kind: 'raw-file',
@@ -134,21 +137,26 @@ export function enumerateLogicalItems(input: InventoryInput): LogicalItem[] {
     })
   }
 
-  if (input.config.includeAgentPresets) {
-    for (const id of input.userPresetIds) {
-      if (!PRESET_ID.test(id)) {
-        throw new SyncError('validation', `invalid agent preset id: ${id}`)
-      }
-      for (const file of PRESET_FILES) {
-        items.push({
-          id: `file:agent-presets/${id}/${file}`,
-          kind: 'raw-file',
-          fileClass: 'executable',
-          repoRel: `agent-presets/${id}/${file}`,
-          liveAbs: input.joinHome('.agent-presets', id, file),
-        })
-      }
+  const selectedPresets = new Set(input.config.selectedAgentPresets)
+  for (const { presetId, rel: rawRel } of input.userPresetFiles) {
+    if (!selectedPresets.has(presetId)) continue
+    if (!PRESET_ID.test(presetId)) {
+      throw new SyncError('validation', `invalid agent preset id: ${presetId}`)
     }
+    const rel = assertPosixRel(rawRel, `agent preset ${presetId} file`)
+    const parts = rel.split('/')
+    if (parts.some((part) => part.startsWith('.') || isDeniedName(part))) {
+      throw new SyncError('validation', `agent preset ${presetId} contains a denied path: ${rel}`)
+    }
+    const repoRel = `agent-presets/${presetId}/${rel}`
+    if (localOnlyFiles.has(repoRel)) continue
+    items.push({
+      id: `file:${repoRel}`,
+      kind: 'raw-file',
+      fileClass: 'executable',
+      repoRel,
+      liveAbs: input.joinHome('.agent-presets', presetId, ...parts),
+    })
   }
 
   rejectCaseCollisions(items.map((item) => item.repoRel))

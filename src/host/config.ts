@@ -7,6 +7,7 @@ import {
 import { SyncError } from '../shared/errors.ts'
 import { rejectHttpsUserinfo } from './secret-scan.ts'
 import { writePrivate } from './paths.ts'
+import { assertPosixRel } from './policy.ts'
 import { assertTrustedAuthority } from './trust.ts'
 
 export async function readConfig(path: string): Promise<SyncConfig> {
@@ -44,11 +45,16 @@ export function normalizeConfig(raw: Partial<SyncConfig>): SyncConfig {
         ]),
       )
       : {},
+    localOnlyFiles: Array.isArray(raw.localOnlyFiles)
+      ? unique(raw.localOnlyFiles.map((value) => String(value).trim()).filter(Boolean))
+      : base.localOnlyFiles,
     selectedProfiles: Array.isArray(raw.selectedProfiles)
       ? unique(raw.selectedProfiles.filter((name): name is 'web' | 'headless' => name === 'web' || name === 'headless'))
       : base.selectedProfiles,
     includeHomePatch: Boolean(raw.includeHomePatch),
-    includeAgentPresets: raw.includeAgentPresets !== false,
+    selectedAgentPresets: Array.isArray(raw.selectedAgentPresets)
+      ? unique(raw.selectedAgentPresets.map((value) => String(value).trim()).filter(Boolean))
+      : base.selectedAgentPresets,
     autoApplySafeSettings: Boolean(raw.autoApplySafeSettings),
     periodicFetchMinutes: clampInt(raw.periodicFetchMinutes, 0, 24 * 60, 0),
     trustedHosts: Array.isArray(raw.trustedHosts) ? unique(raw.trustedHosts.map(String)) : [],
@@ -58,6 +64,7 @@ export function normalizeConfig(raw: Partial<SyncConfig>): SyncConfig {
     throw new SyncError('validation', `invalid branch name: ${next.branch}`)
   }
   if (next.remoteUrl !== '') rejectHttpsUserinfo(next.remoteUrl)
+  for (const path of next.localOnlyFiles) assertPosixRel(path, 'local-only file')
   for (const host of next.trustedHosts) assertTrustedAuthority(host)
   return next
 }

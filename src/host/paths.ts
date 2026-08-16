@@ -1,12 +1,13 @@
-import { mkdir, readdir, realpath } from 'node:fs/promises'
+import { lstat, mkdir, readdir, realpath } from 'node:fs/promises'
 import { homedir, hostname, userInfo } from 'node:os'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { shortId } from '../shared/hash.ts'
 import { SIDECAR_DIR } from '../shared/types.ts'
 import type { DeviceIdentity } from '../shared/types.ts'
 import { SyncError } from '../shared/errors.ts'
+import { PRESET_ID, assertSafeSegment, isDeniedName, type UserPresetFile } from './policy.ts'
 
 export const FILE_MODE = 0o600
 export const DIR_MODE = 0o700
@@ -98,28 +99,62 @@ export async function lstatKind(path: string): Promise<'missing' | 'file' | 'dir
   }
 }
 
-export async function listUserPresetIds(home: string): Promise<string[]> {
+export async function listUserPresetFiles(home: string, presetIds: readonly string[]): Promise<UserPresetFile[]> {
   const root = join(home, '.agent-presets')
   try {
-    const { lstat } = await import('node:fs/promises')
     const info = await lstat(root)
     if (info.isSymbolicLink()) {
       throw new SyncError('validation', 'refusing to follow a symlinked .agent-presets directory')
     }
     if (!info.isDirectory()) return []
-    const entries = await readdir(root, { withFileTypes: true })
-    const ids: string[] = []
-    for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue
-      if (entry.isSymbolicLink()) {
-        throw new SyncError('validation', `refusing preset symlink: ${entry.name}`)
-      }
-      if (entry.isDirectory()) ids.push(entry.name)
-    }
-    return ids.sort()
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw error
+  }
+
+  const files: UserPresetFile[] = []
+  for (const presetId of [...new Set(presetIds)].sort()) {
+    if (!PRESET_ID.test(presetId)) {
+      throw new SyncError('validation', `invalid agent preset id: ${presetId}`)
+    }
+    const presetRoot = join(root, presetId)
+    let info
+    try {
+      info = await lstat(presetRoot)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw error
+    }
+    if (info.isSymbolicLink()) throw new SyncError('validation', `refusing preset symlink: ${presetId}`)
+    if (!info.isDirectory()) throw new SyncError('validation', `agent preset is not a directory: ${presetId}`)
+    await walkPresetFiles(presetRoot, presetId, '', files)
+  }
+  return files.sort((a, b) => `${a.presetId}/${a.rel}`.localeCompare(`${b.presetId}/${b.rel}`))
+}
+
+async function walkPresetFiles(
+  root: string,
+  presetId: string,
+  relDir: string,
+  files: UserPresetFile[],
+): Promise<void> {
+  const dir = relDir === '' ? root : join(root, ...relDir.split('/'))
+  const entries = await readdir(dir, { withFileTypes: true })
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    assertSafeSegment(entry.name, `agent preset ${presetId} path`)
+    if (entry.name.startsWith('.') || isDeniedName(entry.name)) continue
+    const rel = relDir === '' ? entry.name : posix.join(relDir, entry.name)
+    if (entry.isSymbolicLink()) {
+      throw new SyncError('validation', `refusing preset symlink: ${presetId}/${rel}`)
+    }
+    if (entry.isDirectory()) {
+      await walkPresetFiles(root, presetId, rel, files)
+      continue
+    }
+    if (!entry.isFile()) {
+      throw new SyncError('validation', `refusing non-file in agent preset: ${presetId}/${rel}`)
+    }
+    files.push({ presetId, rel })
   }
 }
 

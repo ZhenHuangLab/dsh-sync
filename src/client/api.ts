@@ -36,6 +36,7 @@ export const api = {
   check: () => call<SyncPlan>('POST', '/check'),
   applySettings: (selection?: ApplySelection) => call<SyncPlan>('POST', '/apply-settings', selection ?? {}),
   approveExecutable: (selection: ApplySelection) => call<SyncPlan>('POST', '/approve-executable', selection),
+  restoreLocal: (selection: ApplySelection) => call<SyncPlan>('POST', '/restore-local', selection),
   push: () => call<SyncPlan>('POST', '/push'),
   pull: () => call<SyncPlan>('POST', '/pull'),
   resolve: (id: string, decision: ConflictDecision, path?: string[], excluded?: readonly string[]) => call<SyncPlan>('POST', '/resolve', {

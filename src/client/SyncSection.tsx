@@ -101,6 +101,9 @@ function SyncSectionReady({
   const [conflictResolve, setConflictResolve] = useState<{ id: string; excluded: string[] } | undefined>()
   const conflictResolveRef = useRef(conflictResolve)
   conflictResolveRef.current = conflictResolve
+  const [localRestore, setLocalRestore] = useState<ApplySelection | undefined>()
+  const localRestoreRef = useRef(localRestore)
+  localRestoreRef.current = localRestore
   const [batchDecision, setBatchDecision] = useState<ConflictDecision | null>(null)
   const [batchAck, setBatchAck] = useState(false)
   const [draft, setDraft] = useState<DraftConfig | null>(null)
@@ -131,6 +134,7 @@ function SyncSectionReady({
     setExcludedByItem({})
     setExecSelection(undefined)
     setConflictResolve(undefined)
+    setLocalRestore(undefined)
     setReviewOpen(false)
     setRiskOpen(false)
     setAck(false)
@@ -175,6 +179,15 @@ function SyncSectionReady({
     setDoctorReport(await api.recover())
   }, t('recovered')))
   const [approve, approving] = useInvoke(() => run(async () => {
+    const restore = localRestoreRef.current
+    if (restore) {
+      await api.restoreLocal(restore)
+      setRiskOpen(false)
+      setAck(false)
+      setLocalRestore(undefined)
+      setExecSelection(undefined)
+      return
+    }
     const patch = conflictResolveRef.current
     if (patch) {
       await api.resolve(patch.id, 'take-remote', undefined, patch.excluded)
@@ -204,7 +217,7 @@ function SyncSectionReady({
   const hasChanges = conflicts.length > 0 || safeItems.length > 0 || execItems.length > 0 || outgoing.length > 0
   const canPush = Boolean(sync?.configured && !recoveryNeeded && conflicts.length === 0 && !hasUnappliedRemote && outgoing.length > 0)
   const selectedExecItems = execSelection?.ids
-    ? execItems.filter((item) => execSelection.ids?.includes(item.id))
+    ? (plan?.items ?? []).filter((item) => execSelection.ids?.includes(item.id))
     : execItems
   const execNames = selectedExecItems.map((item) => item.repoRel).join(', ') || t('none')
   const execPartial = selectedExecItems.some((item) => (execSelection?.excluded?.[item.id]?.length ?? 0) > 0)
@@ -494,7 +507,49 @@ function SyncSectionReady({
                 </Tooltip>
               )}>
                 {outgoing.map((item) => (
-                  <ItemRow key={item.id} item={item} t={t} />
+                  <ItemRow
+                    key={`${plan?.id}:${item.id}`}
+                    item={item}
+                    t={t}
+                    pending={pending}
+                    editable={item.kind === 'raw-file'}
+                    hint={item.kind === 'raw-file' ? t('restoreLocalHint') : t('restoreSettingsHint')}
+                    applyLabel={item.kind === 'raw-file' ? t('restoreSelected') : t('restoreFromGit')}
+                    reviewLabel={t('restoreFromGit')}
+                    openLabel={t('restoreFromGit')}
+                    actions={item.kind === 'raw-file' && sync
+                      ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={pending}
+                          onClick={() => void run(async () => {
+                            await api.saveConfig({
+                              localOnlyFiles: [...new Set([...sync.localOnlyFiles, item.repoRel])],
+                            })
+                            await api.check()
+                          }, t('keptLocalOnly'))}
+                        >
+                          {t('keepLocalOnly')}
+                        </Button>
+                      )
+                      : undefined}
+                    excluded={excludedByItem[item.id] ?? []}
+                    onExcludedChange={(excluded) => setExcludedByItem((current) => ({ ...current, [item.id]: excluded }))}
+                    onApply={(excluded) => {
+                      if (!plan) return null
+                      const selection = selectionForItems(plan.id, [item], { [item.id]: excluded }, [item.id])
+                      if (item.fileClass !== 'safe-live') {
+                        setExcludedByItem((current) => ({ ...current, [item.id]: excluded }))
+                        setLocalRestore(selection)
+                        setExecSelection(selection)
+                        setAck(false)
+                        setRiskOpen(true)
+                        return null
+                      }
+                      return run(() => api.restoreLocal(selection), t('restoredFromGit'))
+                    }}
+                  />
                 ))}
               </Group>
 
@@ -586,15 +641,26 @@ function SyncSectionReady({
 
       <RiskConfirmation
         open={riskOpen}
-        title={t('execRiskTitle')}
-        description={t(execPartial ? 'execRiskBodyPartial' : 'execRiskBody', { files: execNames })}
+        title={t(localRestore ? 'restoreRiskTitle' : 'execRiskTitle')}
+        description={t(
+          localRestore
+            ? (execPartial ? 'restoreRiskBodyPartial' : 'restoreRiskBody')
+            : (execPartial ? 'execRiskBodyPartial' : 'execRiskBody'),
+          { files: execNames },
+        )}
         acknowledgeLabel={t('execAck')}
         cancelLabel={t('execCancel')}
-        confirmLabel={approving ? t('applyingExec') : t('execConfirm')}
+        confirmLabel={approving ? t('applyingExec') : t(localRestore ? 'restoreFromGit' : 'execConfirm')}
         acknowledged={ack}
         disabled={pending || !execHasSelection}
         onAcknowledgedChange={setAck}
-        onCancel={() => { setRiskOpen(false); setAck(false); setConflictResolve(undefined) }}
+        onCancel={() => {
+          setRiskOpen(false)
+          setAck(false)
+          setConflictResolve(undefined)
+          setLocalRestore(undefined)
+          setExecSelection(undefined)
+        }}
         onConfirm={approve}
       />
     </section>
@@ -744,6 +810,18 @@ function ConfigFields({
           onChange={(event) => onChange({ ...draft, localOnlyPathsText: event.target.value })}
         />
       </label>
+      <label className={css.field}>
+        <Tooltip label={t('localOnlyFilesHint')} side="bottom" maxWidth={320}>
+          <span className={css.label}>{t('localOnlyFilesTitle')}</span>
+        </Tooltip>
+        <TokenInput
+          value={draft.localOnlyFiles}
+          disabled={pending}
+          ariaLabel={t('localOnlyFilesTitle')}
+          removeLabel={(token) => t('removeToken', { token })}
+          onChange={(value) => onChange({ ...draft, localOnlyFiles: value })}
+        />
+      </label>
       <label className={css.checkRow}>
         <input className={css.nativeControl} type="checkbox" checked={draft.web} disabled={pending} onChange={(event) => onChange({ ...draft, web: event.target.checked })} />
         {t('profileWeb')}
@@ -752,9 +830,17 @@ function ConfigFields({
         <input className={css.nativeControl} type="checkbox" checked={draft.headless} disabled={pending} onChange={(event) => onChange({ ...draft, headless: event.target.checked })} />
         {t('profileHeadless')}
       </label>
-      <label className={css.checkRow}>
-        <input className={css.nativeControl} type="checkbox" checked={draft.includeAgentPresets} disabled={pending} onChange={(event) => onChange({ ...draft, includeAgentPresets: event.target.checked })} />
-        {t('includePresets')}
+      <label className={css.field}>
+        <Tooltip label={t('agentPresetsHint')} side="bottom" maxWidth={320}>
+          <span className={css.label}>{t('agentPresets')}</span>
+        </Tooltip>
+        <TokenInput
+          value={draft.selectedAgentPresets}
+          disabled={pending}
+          ariaLabel={t('agentPresets')}
+          removeLabel={(token) => t('removeToken', { token })}
+          onChange={(value) => onChange({ ...draft, selectedAgentPresets: value })}
+        />
       </label>
       <label className={css.checkRow}>
         <input className={css.nativeControl} type="checkbox" checked={draft.includeHomePatch} disabled={pending} onChange={(event) => onChange({ ...draft, includeHomePatch: event.target.checked })} />
@@ -905,6 +991,7 @@ function ItemRow({
   hint,
   applyLabel,
   reviewLabel,
+  openLabel,
   onExcludedChange,
   onKeepLocal,
   onApply,
@@ -919,6 +1006,7 @@ function ItemRow({
   hint?: string
   applyLabel?: string
   reviewLabel?: string
+  openLabel?: string
   onExcludedChange?: (excluded: string[]) => void
   onKeepLocal?: () => Promise<string | null> | string | null
   onApply?: (excluded: string[]) => Promise<string | null> | string | null
@@ -928,7 +1016,7 @@ function ItemRow({
   const profile = profileFromRepoRel(item.repoRel)
   const preview = item.preview
   const selected = selectedChangeCount(item, excluded)
-  const canApply = Boolean(editable && onApply && selected > 0 && !pending)
+  const canApply = Boolean(onApply && (!editable || selected > 0) && !pending)
 
   return (
     <div>
@@ -938,12 +1026,20 @@ function ItemRow({
           <ItemName item={item} t={t} profile={profile} />
           <div className={css.rowMeta}>{t(ITEM_RELATION_COPY[item.relation])}</div>
         </div>
-        {(actions || item.preview) && (
+        {(actions || item.preview || (openLabel && onApply)) && (
           <div className={css.rowActions}>
             {actions}
-            {item.preview && (
+            {(item.preview || (openLabel && onApply)) && (
               <Tooltip label={reviewLabel ?? t('reviewDiffs')} side="bottom" maxWidth={240}>
-                <Button size="sm" variant="ghost" icon={<IconCodeOutline16 />} aria-label={reviewLabel ?? t('reviewDiffs')} onClick={() => { setApplyError(null); setOpen(true) }} />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={openLabel ? undefined : <IconCodeOutline16 />}
+                  aria-label={reviewLabel ?? t('reviewDiffs')}
+                  onClick={() => { setApplyError(null); setOpen(true) }}
+                >
+                  {openLabel}
+                </Button>
               </Tooltip>
             )}
           </div>
@@ -957,7 +1053,7 @@ function ItemRow({
         closeLabel={t('close')}
         className={css.reviewModal}
         contentClassName={css.reviewModalContent}
-        footer={editable && onApply
+        footer={onApply
           ? (
             <div className={css.modalActions}>
               <Button variant="ghost" size="md" onClick={() => setOpen(false)}>{t('execCancel')}</Button>
@@ -1021,9 +1117,10 @@ interface DraftConfig {
   payloadRoot: 'payload' | '.'
   selectedNamespaces: string
   localOnlyPathsText: string
+  localOnlyFiles: string
   web: boolean
   headless: boolean
-  includeAgentPresets: boolean
+  selectedAgentPresets: string
   includeHomePatch: boolean
   autoApplySafeSettings: boolean
   periodicFetchMinutes: string
@@ -1038,9 +1135,10 @@ function draftFromSync(sync: SyncStatus): DraftConfig {
     payloadRoot: sync.payloadRoot,
     selectedNamespaces: sync.selectedNamespaces.join(', '),
     localOnlyPathsText: encodeLocalOnlyPaths(sync.localOnlyPaths),
+    localOnlyFiles: sync.localOnlyFiles.join(', '),
     web: sync.selectedProfiles.includes('web'),
     headless: sync.selectedProfiles.includes('headless'),
-    includeAgentPresets: sync.includeAgentPresets,
+    selectedAgentPresets: sync.selectedAgentPresets.join(', '),
     includeHomePatch: sync.includeHomePatch,
     autoApplySafeSettings: sync.autoApplySafeSettings,
     periodicFetchMinutes: String(sync.periodicFetchMinutes),
@@ -1056,8 +1154,9 @@ function configSignature(sync: SyncStatus): string {
     sync.payloadRoot,
     sync.selectedNamespaces.map((item) => item.trim()).filter(Boolean).join(','),
     encodeLocalOnlyPaths(sync.localOnlyPaths),
+    sync.localOnlyFiles.map((item) => item.trim()).filter(Boolean).sort().join(','),
     [...sync.selectedProfiles].sort().join(','),
-    String(sync.includeAgentPresets),
+    sync.selectedAgentPresets.map((item) => item.trim()).filter(Boolean).sort().join(','),
     String(sync.includeHomePatch),
     String(sync.autoApplySafeSettings),
     String(sync.periodicFetchMinutes),
@@ -1074,8 +1173,9 @@ function draftSignature(draft: DraftConfig): string {
     draft.payloadRoot,
     draft.selectedNamespaces.split(',').map((item) => item.trim()).filter(Boolean).join(','),
     draft.localOnlyPathsText.trim(),
+    draft.localOnlyFiles.split(',').map((item) => item.trim()).filter(Boolean).sort().join(','),
     profiles.join(','),
-    String(draft.includeAgentPresets),
+    draft.selectedAgentPresets.split(',').map((item) => item.trim()).filter(Boolean).sort().join(','),
     String(draft.includeHomePatch),
     String(draft.autoApplySafeSettings),
     String(Number(draft.periodicFetchMinutes) || 0),
@@ -1111,8 +1211,9 @@ function fromDraft(draft: DraftConfig, t: TranslateNS<'settings.gitSync'>): Part
     payloadRoot: draft.payloadRoot,
     selectedNamespaces: draft.selectedNamespaces.split(',').map((item) => item.trim()).filter(Boolean),
     localOnlyPaths,
+    localOnlyFiles: draft.localOnlyFiles.split(',').map((item) => item.trim()).filter(Boolean),
     selectedProfiles: profiles,
-    includeAgentPresets: draft.includeAgentPresets,
+    selectedAgentPresets: draft.selectedAgentPresets.split(',').map((item) => item.trim()).filter(Boolean),
     includeHomePatch: draft.includeHomePatch,
     autoApplySafeSettings: draft.autoApplySafeSettings,
     periodicFetchMinutes: Number(draft.periodicFetchMinutes) || 0,

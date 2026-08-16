@@ -33,11 +33,14 @@ import { changeKeys, lineDiff, reconstruct } from '../shared/line-diff.ts'
 import { isPlainObject } from '../shared/deep-equal.ts'
 import { decodeYaml, encodeYaml } from '../shared/yaml.ts'
 import {
+  PRESET_ID,
   enumerateLogicalItems,
+  isDeniedName,
   localOnlyPrefixes,
   payloadJoin,
   settingsItemId,
   settingsRepoRel,
+  type UserPresetFile,
 } from './policy.ts'
 import { assertCleanScan, isPublicRemoteHint, rejectHttpsUserinfo, scanTargets } from './secret-scan.ts'
 import { classifyTriple } from './merge.ts'
@@ -59,7 +62,7 @@ import {
   deviceIdentity,
   ensureSidecar,
   joinHome,
-  listUserPresetIds,
+  listUserPresetFiles,
   resolveHome,
   sidecarPaths,
   type SidecarPaths,
@@ -180,8 +183,9 @@ export class SyncService {
         || JSON.stringify(current.selectedNamespaces) !== JSON.stringify(next.selectedNamespaces)
         || JSON.stringify(current.selectedProfiles) !== JSON.stringify(next.selectedProfiles)
         || current.includeHomePatch !== next.includeHomePatch
-        || current.includeAgentPresets !== next.includeAgentPresets
+        || JSON.stringify(current.selectedAgentPresets) !== JSON.stringify(next.selectedAgentPresets)
         || JSON.stringify(current.localOnlyPaths) !== JSON.stringify(next.localOnlyPaths)
+        || JSON.stringify(current.localOnlyFiles) !== JSON.stringify(next.localOnlyFiles)
       if (projectionChanged) {
         const state = await this.state()
         state.itemBases = {}
@@ -243,13 +247,14 @@ export class SyncService {
       selectedNamespaces: config.selectedNamespaces,
       selectedProfiles: config.selectedProfiles,
       includeHomePatch: config.includeHomePatch,
-      includeAgentPresets: config.includeAgentPresets,
+      selectedAgentPresets: [...config.selectedAgentPresets],
       autoApplySafeSettings: config.autoApplySafeSettings,
       periodicFetchMinutes: config.periodicFetchMinutes,
       trustedHosts: [...config.trustedHosts],
       localOnlyPaths: Object.fromEntries(
         Object.entries(config.localOnlyPaths).map(([ns, paths]) => [ns, [...paths]]),
       ),
+      localOnlyFiles: [...config.localOnlyFiles],
       lock,
       error: this.lastError,
     }
@@ -289,6 +294,75 @@ export class SyncService {
       const applied = await this.applyRawPlan(plan, selected, selection?.excluded)
       await this.recordRawBases(plan, applied)
       if (this.ctx) await this.installAppliedProfiles(plan, applied)
+      return this.finishApply(plan)
+    }))
+  }
+
+  async restoreLocal(selection: ApplySelection): Promise<SyncPlan> {
+    return this.lock.withLock(() => this.run('restore-local', async () => {
+      const plan = this.cachedPlan ?? await this.buildPlan()
+      if (selection.planId !== plan.id) {
+        throw new SyncError('conflict', 'the compared plan changed; compare with Git again')
+      }
+      const [id] = selection.ids ?? []
+      if (!id || selection.ids?.length !== 1) {
+        throw new SyncError('validation', 'restore local requires exactly one selected item')
+      }
+      const item = plan.items.find((entry) => entry.id === id)
+      if (!item) throw new SyncError('not-found', `unknown plan item ${id}`)
+      if (item.relation !== 'local-only') {
+        throw new SyncError('validation', `item ${id} is not waiting to push`)
+      }
+      const excluded = selection.excluded?.[id] ?? []
+      for (const excludedId of Object.keys(selection.excluded ?? {})) {
+        if (excludedId !== id) throw new SyncError('validation', `excluded changes supplied for unselected item ${excludedId}`)
+      }
+      if (excluded.length > 0) {
+        if (!item.preview) throw new SyncError('validation', `no compared diff for ${id}`)
+        const valid = new Set(changeKeys(lineDiff(item.preview.oldText, item.preview.newText)))
+        if (excluded.some((key) => !valid.has(key))) {
+          throw new SyncError('conflict', `the compared diff for ${id} changed; compare with Git again`)
+        }
+      }
+      await this.assertPlanRemoteCurrent(plan)
+
+      if (item.kind === 'settings-namespace' && item.namespace) {
+        if (excluded.length > 0) {
+          throw new SyncError('validation', 'settings can only be restored as a complete namespace')
+        }
+        const config = await this.config()
+        const byNs = descriptorsByNs(this.describe())
+        const view = viewOf(byNs.get(item.namespace), item.namespace)
+        const remoteDoc = decodeSettingsDocument(await this.readRepoFile(config, plan.remoteCommit, settingsRepoRel()))
+        const remoteUser = remoteDoc.namespaces[item.namespace]?.user
+        const next: SyncPlan = { ...plan, settings: [] }
+        this.patchCachedSettings(
+          next,
+          config,
+          item.namespace,
+          stripProjection(config, item.namespace, remoteUser, view.secrets),
+          view,
+        )
+        const applied = await this.applySettingsPlan(next)
+        await this.recordSettingsBases(plan, applied)
+        return this.finishApply(plan)
+      }
+
+      if (item.kind !== 'raw-file' || !item.liveAbs) {
+        throw new SyncError('validation', `item ${id} cannot be restored from Git`)
+      }
+      const config = await this.config()
+      const localText = await readLiveText(item.liveAbs)
+      const remoteText = normalizeRawPayload(
+        item.repoRel,
+        await this.readRepoFile(config, plan.remoteCommit, item.repoRel),
+        localText,
+      )
+      const applied = await this.applyRawPlan(plan, new Set([id]), selection.excluded)
+      if (applied.has(id)) {
+        await this.recordRawBases(plan, new Map([[id, remoteText ?? null]]))
+        if (this.ctx) await this.installAppliedProfiles(plan, applied)
+      }
       return this.finishApply(plan)
     }))
   }
@@ -576,15 +650,24 @@ export class SyncService {
     return settings.describe({ redactSecrets: true })
   }
 
-  private async items(config: SyncConfig): Promise<LogicalItem[]> {
-    const presets = await listUserPresetIds(this.paths.home)
-    const registered = new Set(this.describe().map((item) => String(item.ns)))
+  private async items(config: SyncConfig, remoteCommit?: string | null): Promise<LogicalItem[]> {
+    for (const presetId of config.selectedAgentPresets) {
+      if (!PRESET_ID.test(presetId)) {
+        throw new SyncError('validation', `invalid agent preset id: ${presetId}`)
+      }
+    }
+    const localPresetFiles = await listUserPresetFiles(this.paths.home, config.selectedAgentPresets)
+    const remotePresetFiles = remoteCommit
+      ? selectedPresetFilesFromTree(config, await git.listTree(await this.gitCtx(), remoteCommit))
+      : []
+    const presetFiles = new Map<string, UserPresetFile>()
+    for (const file of [...localPresetFiles, ...remotePresetFiles]) {
+      presetFiles.set(`${file.presetId}/${file.rel}`, file)
+    }
     return enumerateLogicalItems({
       config,
-      home: this.paths.home,
       joinHome: (...parts) => joinHome(this.paths.home, ...parts),
-      userPresetIds: presets,
-      registeredNamespaces: registered,
+      userPresetFiles: [...presetFiles.values()],
     })
   }
 
@@ -625,22 +708,10 @@ export class SyncService {
     this.phase = 'CAPTURING'
     const config = await this.config()
     const state = await this.state()
-    const items = await this.items(config)
     const descriptors = this.describe()
     const capture = captureNamespaces(config, descriptors)
     const localSettingsText = encodeSettingsDocument(capture.document.namespaces, this.dshVersion)
     const settingsHash = hashDocument(capture.document)
-
-    this.phase = 'SCANNING'
-    const scan: Array<{ path: string; text: string }> = [{ path: settingsRepoRel(), text: localSettingsText }]
-    const localFiles = new Map<string, string | undefined>()
-    for (const item of items) {
-      if (item.kind !== 'raw-file' || !item.liveAbs) continue
-      const text = await readLiveText(item.liveAbs)
-      localFiles.set(item.id, text)
-      if (text !== undefined) scan.push({ path: item.repoRel, text })
-    }
-    assertCleanScan(scan)
 
     this.phase = 'FETCHING'
     let remoteCommit: string | null = null
@@ -651,6 +722,18 @@ export class SyncService {
     } else {
       remoteCommit = await git.currentHead(ctx)
     }
+
+    this.phase = 'SCANNING'
+    const items = await this.items(config, remoteCommit)
+    const scan: Array<{ path: string; text: string }> = [{ path: settingsRepoRel(), text: localSettingsText }]
+    const localFiles = new Map<string, string | undefined>()
+    for (const item of items) {
+      if (item.kind !== 'raw-file' || !item.liveAbs) continue
+      const text = await readLiveText(item.liveAbs)
+      localFiles.set(item.id, text)
+      if (text !== undefined) scan.push({ path: item.repoRel, text })
+    }
+    assertCleanScan(scan)
 
     this.phase = 'PLANNING'
     const remoteSettings = decodeSettingsDocument(await this.readRepoFile(config, remoteCommit, settingsRepoRel()))
@@ -729,7 +812,7 @@ export class SyncService {
           preview: previewPair(
             item.namespace,
             encodeYaml(localUser ?? null),
-            encodeYaml((desired ?? remoteUser ?? localUser) ?? null),
+            encodeYaml((desired !== undefined ? desired : remoteUser) ?? null),
           ),
         })
         continue
@@ -1190,9 +1273,11 @@ export class SyncService {
   private async commitAndPush(config: SyncConfig, plan: SyncPlan): Promise<void> {
     this.phase = 'COMMITTING'
     const ctx = await this.ensureRepo(config)
+    let remoteHead = plan.remoteCommit
     if (config.remoteUrl) {
       await git.fetchBranch(ctx, config.remoteUrl, config.branch)
       const origin = await git.revParse(ctx, `refs/remotes/origin/${config.branch}`)
+      remoteHead = origin
       if (origin && origin !== plan.remoteCommit) {
         throw new SyncError('conflict', 'remote advanced between plan and push; fetch and recompute')
       }
@@ -1207,7 +1292,7 @@ export class SyncService {
       const remoteDoc = decodeSettingsDocument(await this.readRepoFile(config, plan.remoteCommit, settingsRepoRel()))
       const capture = captureNamespaces(config, this.describe(), remoteDoc.namespaces)
       const settingsText = encodeSettingsDocument(capture.document.namespaces, this.dshVersion)
-      const inventory = await this.items(config)
+      const inventory = await this.items(config, remoteHead)
       const written: string[] = []
       const scan = [{ path: settingsRepoRel(), text: settingsText }]
       const settingsPath = join(this.paths.repo, payloadJoin(config.payloadRoot, settingsRepoRel()))
@@ -1281,6 +1366,20 @@ function protectedSettingsPaths(
     .map((prefix) => prefix.split('.').filter(Boolean))
     .filter((path) => path.length > 0)
   return [...secrets, ...localOnly]
+}
+
+function selectedPresetFilesFromTree(config: SyncConfig, tree: readonly string[]): UserPresetFile[] {
+  const selected = new Set(config.selectedAgentPresets)
+  const prefix = `${payloadJoin(config.payloadRoot, 'agent-presets')}/`
+  const files: UserPresetFile[] = []
+  for (const path of tree) {
+    if (!path.startsWith(prefix)) continue
+    const [presetId, ...parts] = path.slice(prefix.length).split('/')
+    if (!presetId || !selected.has(presetId) || !PRESET_ID.test(presetId) || parts.length === 0) continue
+    if (parts.some((part) => part === '' || part.startsWith('.') || isDeniedName(part))) continue
+    files.push({ presetId, rel: parts.join('/') })
+  }
+  return files
 }
 
 function conflictValueText(value: unknown): string | undefined {
