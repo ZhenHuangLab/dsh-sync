@@ -38,7 +38,8 @@ export declare class SyncService {
     approveExecutable(selection: ApplySelection): Promise<SyncPlan>;
     push(): Promise<SyncPlan>;
     pull(): Promise<SyncPlan>;
-    resolve(id: string, decision: ConflictDecision, path?: string[]): Promise<SyncPlan>;
+    resolve(id: string, decision: ConflictDecision, path?: string[], excluded?: readonly string[]): Promise<SyncPlan>;
+    private resolveRawSelection;
     doctor(): Promise<DoctorReport>;
     recover(): Promise<DoctorReport>;
     diffText(): Promise<string>;

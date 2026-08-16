@@ -35,8 +35,8 @@ dsh-sync gives you a safer workflow:
 - **Keep secrets and local values local** — credentials and configured machine-specific fields are excluded.
 - **Review before applying** — inspect incoming changes and toggle individual added or removed lines.
 - **Separate settings from executable files** — changes that can affect code or plugins require explicit confirmation.
-- **Handle conflicts clearly** — keep your local value or take the remote value without manually editing Git internals.
-- **Recover from interrupted writes** — backups and recovery actions help protect live configuration.
+- **Handle conflicts clearly** — cherry-pick local vs remote lines, or keep/take a whole file, without editing Git internals.
+- **Repair interrupted writes** — backups and a repair action restore live configuration after a failed apply.
 
 ## Installation
 
@@ -60,7 +60,7 @@ dsh plugin --profile headless add dsh-sync
 2. Enter your Git remote URL and branch.
 3. Select the settings namespaces, profiles, patches, and presets you want to sync.
 4. Add any machine-specific settings paths to **Keep local-only paths**.
-5. Save the configuration and select **Check**.
+5. Save the configuration and select **Compare**.
 6. Review the incoming and outgoing changes.
 7. Apply settings, confirm executable changes, resolve conflicts, or push local changes.
 
@@ -92,7 +92,7 @@ Profile patches, home patches, plugin manifests, and user presets can affect cod
 
 ### Conflict handling
 
-When local and remote values both changed, dsh-sync shows the conflict and lets you choose **Keep local** or **Take remote**. Remote changes are checked again before anything is written.
+When local and remote values both changed, dsh-sync shows the conflict. You can cherry-pick individual lines, or choose **Keep local** / **Take remote** for the whole file. Settings conflicts are decided per key. Remote changes are checked again before anything is written.
 
 ### Safe recovery
 

@@ -6,7 +6,6 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 /// <reference path="./css-modules.d.ts" />
 import {
   Button,
-  DisclosureRow,
   Input,
   Modal,
   Pill,
@@ -95,11 +94,13 @@ function SyncSectionReady({
   const [riskOpen, setRiskOpen] = useState(false)
   const [ack, setAck] = useState(false)
   const [reviewOpen, setReviewOpen] = useState(false)
-  const [execReviewed, setExecReviewed] = useState(false)
   const [excludedByItem, setExcludedByItem] = useState<Record<string, string[]>>({})
   const [execSelection, setExecSelection] = useState<ApplySelection | undefined>()
   const execSelectionRef = useRef(execSelection)
   execSelectionRef.current = execSelection
+  const [conflictResolve, setConflictResolve] = useState<{ id: string; excluded: string[] } | undefined>()
+  const conflictResolveRef = useRef(conflictResolve)
+  conflictResolveRef.current = conflictResolve
   const [batchDecision, setBatchDecision] = useState<ConflictDecision | null>(null)
   const [batchAck, setBatchAck] = useState(false)
   const [draft, setDraft] = useState<DraftConfig | null>(null)
@@ -127,9 +128,9 @@ function SyncSectionReady({
   }, [sync?.configured, recoveryNeeded])
 
   useEffect(() => {
-    setExecReviewed(false)
     setExcludedByItem({})
     setExecSelection(undefined)
+    setConflictResolve(undefined)
     setReviewOpen(false)
     setRiskOpen(false)
     setAck(false)
@@ -174,6 +175,15 @@ function SyncSectionReady({
     setDoctorReport(await api.recover())
   }, t('recovered')))
   const [approve, approving] = useInvoke(() => run(async () => {
+    const patch = conflictResolveRef.current
+    if (patch) {
+      await api.resolve(patch.id, 'take-remote', undefined, patch.excluded)
+      setRiskOpen(false)
+      setAck(false)
+      setConflictResolve(undefined)
+      setExecSelection(undefined)
+      return
+    }
     const selection = execSelectionRef.current
     if (!selection) return
     await api.approveExecutable(selection)
@@ -223,9 +233,17 @@ function SyncSectionReady({
 
   const reviewExecDisabled = pending || !sync?.configured || recoveryNeeded || conflicts.length > 0 || execItems.length === 0
   const reviewExecHint = operationHint(conflicts.length > 0 ? t('execHintConflict') : execItems.length === 0 ? t('execHintNoExec') : '')
-
-  const approveExecDisabled = reviewExecDisabled || !execReviewed
-  const approveExecHint = operationHint(conflicts.length > 0 ? t('execHintConflict') : execItems.length === 0 ? t('execHintNoExec') : !execReviewed ? t('execHintReview') : '')
+  const execSelectedCount = execItems.reduce(
+    (count, item) => count + selectedChangeCount(item, excludedByItem[item.id] ?? []),
+    0,
+  )
+  const approveExecDisabled = reviewExecDisabled || execSelectedCount === 0
+  const approveExecHint = operationHint(
+    conflicts.length > 0 ? t('execHintConflict')
+      : execItems.length === 0 ? t('execHintNoExec')
+        : execSelectedCount === 0 ? t('reviewRequired')
+          : '',
+  )
 
   const pushDisabled = pending || !canPush
   const pushHint = operationHint(conflicts.length > 0 ? t('pushHintConflict') : hasUnappliedRemote ? t('pushHintRemote') : outgoing.length === 0 ? t('pushHintNoOutgoing') : '')
@@ -336,6 +354,7 @@ function SyncSectionReady({
                   </Tooltip>
                 </div>
               )}>
+                {conflicts.length > 0 && <p className={css.hint}>{t('conflictsIntro')}</p>}
                 {conflicts.map((item) => (
                   item.kind === 'settings-namespace' && item.conflicts?.length
                     ? (
@@ -343,7 +362,13 @@ function SyncSectionReady({
                         <div className={css.pathConflictList}>
                           {item.conflicts.map((conflict) => (
                             <div className={css.pathConflictRow} key={conflict.path.join('.')}>
-                              <span className={css.pathConflictName}>{conflict.path.join('.')}</span>
+                              <div className={css.pathConflictCopy}>
+                                <span className={css.pathConflictName}>{conflict.path.join('.')}</span>
+                                <div className={css.pathConflictSides}>
+                                  <pre className={css.pathConflictSide}>{t('keepLocal')}: {conflict.localText ?? t('none')}</pre>
+                                  <pre className={css.pathConflictSide}>{t('takeRemote')}: {conflict.remoteText ?? t('none')}</pre>
+                                </div>
+                              </div>
                               <div className={css.rowActions}>
                                 <Button size="sm" variant="ghost" disabled={resolveAllDisabled} onClick={() => void run(() => api.resolve(item.id, 'keep-local' satisfies ConflictDecision, conflict.path))}>{t('keepLocal')}</Button>
                                 <Button size="sm" variant="ghost" disabled={resolveAllDisabled} onClick={() => void run(() => api.resolve(item.id, 'take-remote', conflict.path))}>{t('takeRemote')}</Button>
@@ -355,9 +380,32 @@ function SyncSectionReady({
                     )
                     : (
                       <ItemRow
-                        key={item.id}
+                        key={`${plan?.id}:${item.id}`}
                         item={item}
                         t={t}
+                        pending={pending}
+                        editable={Boolean(item.preview)}
+                        hint={t('reviewConflictHint')}
+                        applyLabel={t('resolveSelected')}
+                        reviewLabel={t('reviewConflict')}
+                        excluded={excludedByItem[item.id] ?? []}
+                        onExcludedChange={(excluded) => setExcludedByItem((current) => ({ ...current, [item.id]: excluded }))}
+                        onKeepLocal={() => run(() => api.resolve(item.id, 'keep-local' satisfies ConflictDecision), t('saved'))}
+                        onApply={(excluded) => {
+                          if (!plan) return t('conflict')
+                          if (item.fileClass !== 'safe-live') {
+                            setExcludedByItem((current) => ({ ...current, [item.id]: excluded }))
+                            setConflictResolve({ id: item.id, excluded })
+                            setExecSelection(selectionForItems(plan.id, [item], { [item.id]: excluded }, [item.id]))
+                            setAck(false)
+                            setRiskOpen(true)
+                            return null
+                          }
+                          return run(
+                            () => api.resolve(item.id, 'take-remote', undefined, excluded),
+                            t('saved'),
+                          )
+                        }}
                         actions={(
                           <>
                             <Button size="sm" variant="ghost" disabled={resolveAllDisabled} onClick={() => void run(() => api.resolve(item.id, 'keep-local' satisfies ConflictDecision))}>{t('keepLocal')}</Button>
@@ -506,7 +554,6 @@ function SyncSectionReady({
         onClose={() => setReviewOpen(false)}
         onContinue={() => {
           if (!plan) return
-          setExecReviewed(true)
           setReviewOpen(false)
           setExecSelection(selectionForItems(plan.id, execItems, excludedByItem))
           setAck(false)
@@ -547,7 +594,7 @@ function SyncSectionReady({
         acknowledged={ack}
         disabled={pending || !execHasSelection}
         onAcknowledgedChange={setAck}
-        onCancel={() => { setRiskOpen(false); setAck(false) }}
+        onCancel={() => { setRiskOpen(false); setAck(false); setConflictResolve(undefined) }}
         onConfirm={approve}
       />
     </section>
@@ -772,26 +819,12 @@ function ExecDiffReviewModal({
   onClose: () => void
   onContinue: () => void
 }): ReactNode {
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-
-  useEffect(() => {
-    if (open) setExpanded(new Set())
-  }, [open])
-
-  const toggle = (id: string) => {
-    setExpanded((current) => {
-      const next = new Set(current)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
   const selected = items.reduce(
     (count, item) => count + selectedChangeCount(item, excludedByItem[item.id] ?? []),
     0,
   )
-  const reviewed = items.length > 0 && selected > 0 && items.every((item) => expanded.has(item.id))
+  const total = items.reduce((count, item) => count + totalChangeCount(item), 0)
+  const canApply = selected > 0
 
   return (
     <Modal
@@ -800,44 +833,63 @@ function ExecDiffReviewModal({
       title={t('reviewAllDiffs')}
       closeLabel={t('close')}
       description={t('execIntro')}
+      className={css.reviewModal}
       contentClassName={css.reviewModalContent}
       footer={(
         <div className={css.modalActions}>
           <Button variant="ghost" size="md" onClick={onClose}>{t('execCancel')}</Button>
-          <Button variant="primary" size="md" disabled={!reviewed} onClick={onContinue}>{t('reviewContinue')}</Button>
+          <Button variant="primary" size="md" disabled={!canApply} onClick={onContinue}>
+            {selected === total ? t('approveExec') : t('applyPatched')}
+          </Button>
         </div>
       )}
     >
+      <div className={css.reviewToolbar}>
+        <p className={css.reviewDiffSummary} role="status" aria-atomic="true">
+          {t('reviewSelected', { applied: selected, total })}
+        </p>
+        <div className={css.reviewToolbarActions}>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={selected === total}
+            onClick={() => {
+              for (const item of items) onExcludedChange(item.id, [])
+            }}
+          >
+            {t('selectAllChanges')}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={selected === 0}
+            onClick={() => {
+              for (const item of items) onExcludedChange(item.id, itemChangeKeys(item))
+            }}
+          >
+            {t('deselectAllChanges')}
+          </Button>
+        </div>
+      </div>
       <div className={css.reviewList}>
         {items.map((item) => (
-          <DisclosureRow
-            key={item.id}
-            icon={null}
-            title={item.preview?.path ?? item.namespace ?? item.repoRel}
-            open={expanded.has(item.id)}
-            expandable
-            onToggle={() => toggle(item.id)}
-          >
-            {item.preview
-              ? (
-                <ReviewDiff
-                  path={item.preview.path}
-                  oldText={item.preview.oldText}
-                  newText={item.preview.newText}
-                  excluded={excludedByItem[item.id] ?? []}
-                  editable
-                  t={t}
-                  onExcludedChange={(keys) => onExcludedChange(item.id, keys)}
-                />
-              )
-              : <p className={css.hint}>{t('none')}</p>}
-          </DisclosureRow>
+          item.preview
+            ? (
+              <ReviewDiff
+                key={item.id}
+                path={item.preview.path}
+                oldText={item.preview.oldText}
+                newText={item.preview.newText}
+                excluded={excludedByItem[item.id] ?? []}
+                editable
+                t={t}
+                onExcludedChange={(keys) => onExcludedChange(item.id, keys)}
+              />
+            )
+            : <p key={item.id} className={css.hint}>{t('none')}</p>
         ))}
       </div>
-      <p className={reviewed ? css.savedNotice : css.hint} role="status">
-        {t('reviewCount', { done: expanded.size, total: items.length })}
-      </p>
-      {!reviewed && <p className={css.hint}>{t('reviewRequired')}</p>}
+      {!canApply && <p className={css.hint}>{t('reviewRequired')}</p>}
     </Modal>
   )
 }
@@ -850,7 +902,11 @@ function ItemRow({
   editable = false,
   pending = false,
   excluded = [],
+  hint,
+  applyLabel,
+  reviewLabel,
   onExcludedChange,
+  onKeepLocal,
   onApply,
 }: {
   item: PlanItem
@@ -860,7 +916,11 @@ function ItemRow({
   editable?: boolean
   pending?: boolean
   excluded?: string[]
+  hint?: string
+  applyLabel?: string
+  reviewLabel?: string
   onExcludedChange?: (excluded: string[]) => void
+  onKeepLocal?: () => Promise<string | null> | string | null
   onApply?: (excluded: string[]) => Promise<string | null> | string | null
 }): ReactNode {
   const [open, setOpen] = useState(false)
@@ -882,8 +942,8 @@ function ItemRow({
           <div className={css.rowActions}>
             {actions}
             {item.preview && (
-              <Tooltip label={t('reviewDiffs')} side="bottom" maxWidth={240}>
-                <Button size="sm" variant="ghost" icon={<IconCodeOutline16 />} aria-label={t('reviewDiffs')} onClick={() => { setApplyError(null); setOpen(true) }} />
+              <Tooltip label={reviewLabel ?? t('reviewDiffs')} side="bottom" maxWidth={240}>
+                <Button size="sm" variant="ghost" icon={<IconCodeOutline16 />} aria-label={reviewLabel ?? t('reviewDiffs')} onClick={() => { setApplyError(null); setOpen(true) }} />
               </Tooltip>
             )}
           </div>
@@ -895,11 +955,29 @@ function ItemRow({
         onClose={() => setOpen(false)}
         title={item.preview?.path ?? item.repoRel}
         closeLabel={t('close')}
+        className={css.reviewModal}
         contentClassName={css.reviewModalContent}
         footer={editable && onApply
           ? (
             <div className={css.modalActions}>
               <Button variant="ghost" size="md" onClick={() => setOpen(false)}>{t('execCancel')}</Button>
+              {onKeepLocal && (
+                <Button
+                  variant="ghost"
+                  size="md"
+                  disabled={pending}
+                  onClick={() => {
+                    void (async () => {
+                      setApplyError(null)
+                      const message = await onKeepLocal()
+                      if (message) setApplyError(message)
+                      else setOpen(false)
+                    })()
+                  }}
+                >
+                  {t('keepLocal')}
+                </Button>
+              )}
               <Button
                 variant="primary"
                 size="md"
@@ -913,7 +991,7 @@ function ItemRow({
                   })()
                 }}
               >
-                {t('applyPatched')}
+                {applyLabel ?? t('applyPatched')}
               </Button>
             </div>
           )
@@ -927,6 +1005,7 @@ function ItemRow({
             excluded={excluded}
             editable={editable}
             t={t}
+            hint={hint}
             onExcludedChange={editable ? onExcludedChange : undefined}
           />
         )}
@@ -1095,9 +1174,20 @@ function parseLocalOnlyPaths(text: string): Record<string, string[]> | null {
   return result
 }
 
+function itemChangeKeys(item: PlanItem): string[] {
+  if (!item.preview) return []
+  return changeKeys(lineDiff(item.preview.oldText, item.preview.newText))
+}
+
+function totalChangeCount(item: PlanItem): number {
+  if (!item.preview) return 0
+  const keys = itemChangeKeys(item)
+  return keys.length > 0 ? keys.length : 1
+}
+
 function selectedChangeCount(item: PlanItem, excluded: readonly string[]): number {
   if (!item.preview) return 0
-  const keys = changeKeys(lineDiff(item.preview.oldText, item.preview.newText))
+  const keys = itemChangeKeys(item)
   const changes = keys.length > 0 ? keys : ['file-change']
   const excludedSet = new Set(excluded)
   return changes.filter((key) => !excludedSet.has(key)).length

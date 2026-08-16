@@ -317,18 +317,42 @@
   }
 }
 
+.reviewModal.reviewModal {
+  width: min(960px, 100%);
+  max-height: calc(100vh - 48px);
+}
+
 .reviewModalContent {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   gap: 10px;
   min-width: 0;
-  max-height: min(70vh, 640px);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.reviewToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.reviewToolbarActions,
+.reviewDiffToolbarActions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .reviewList {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 12px;
   min-width: 0;
 }
 
@@ -354,9 +378,17 @@
 
 .pathConflictRow {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+}
+
+.pathConflictCopy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
 }
 
 .pathConflictName {
@@ -367,10 +399,32 @@
   overflow-wrap: anywhere;
 }
 
+.pathConflictSides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pathConflictSide {
+  min-width: 0;
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-family: var(--dsw-alias-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 @media (width <= 560px) {
   .pathConflictRow {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .pathConflictSides {
+    grid-template-columns: 1fr;
   }
 }
 
@@ -406,9 +460,17 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
   min-height: 40px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+
+.reviewDiffToolbarMeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .reviewDiffToolbar strong {
@@ -421,6 +483,7 @@
 .reviewDiffSummary,
 .reviewDiffHint,
 .reviewDiffEmpty {
+  margin: 0;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
 }
@@ -433,7 +496,8 @@
 
 .reviewDiffLines {
   overflow: auto;
-  max-height: min(54vh, 560px);
+  max-height: min(56vh, 640px);
+  overscroll-behavior: contain;
 }
 
 .reviewDiffLine {

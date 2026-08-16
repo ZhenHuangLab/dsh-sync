@@ -38,7 +38,12 @@ export const api = {
   approveExecutable: (selection: ApplySelection) => call<SyncPlan>('POST', '/approve-executable', selection),
   push: () => call<SyncPlan>('POST', '/push'),
   pull: () => call<SyncPlan>('POST', '/pull'),
-  resolve: (id: string, decision: ConflictDecision, path?: string[]) => call<SyncPlan>('POST', '/resolve', path?.length ? { id, decision, path } : { id, decision }),
+  resolve: (id: string, decision: ConflictDecision, path?: string[], excluded?: readonly string[]) => call<SyncPlan>('POST', '/resolve', {
+    id,
+    decision,
+    ...(path?.length ? { path } : {}),
+    ...(excluded ? { excluded } : {}),
+  }),
   doctor: () => call<DoctorReport>('POST', '/doctor'),
   recover: () => call<DoctorReport>('POST', '/recover'),
 }

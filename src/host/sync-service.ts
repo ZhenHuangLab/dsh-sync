@@ -320,11 +320,20 @@ export class SyncService {
     }))
   }
 
-  async resolve(id: string, decision: ConflictDecision, path?: string[]): Promise<SyncPlan> {
+  async resolve(id: string, decision: ConflictDecision, path?: string[], excluded?: readonly string[]): Promise<SyncPlan> {
     return this.lock.withLock(() => this.run('resolve', async () => {
       const plan = this.cachedPlan ?? await this.buildPlan()
       const item = plan.items.find((entry) => entry.id === id)
       if (!item) throw new SyncError('not-found', `unknown plan item ${id}`)
+      if (excluded) {
+        if (item.kind !== 'raw-file') {
+          throw new SyncError('validation', 'line selection resolve is only supported for files')
+        }
+        if (item.relation !== 'conflict') {
+          throw new SyncError('validation', `item ${id} is not conflicted`)
+        }
+        return this.resolveRawSelection(plan, item, excluded)
+      }
       item.decision = decision
       if (item.kind === 'settings-namespace' && item.namespace) {
         // Recompute that namespace with the decision applied at the root or path.
@@ -381,6 +390,45 @@ export class SyncService {
       this.emit('plan', this.cachedPlan)
       return this.cachedPlan
     }))
+  }
+
+  private async resolveRawSelection(
+    plan: SyncPlan,
+    item: PlanItem,
+    excluded: readonly string[],
+  ): Promise<SyncPlan> {
+    if (!item.preview) throw new SyncError('validation', `no preview for ${item.id}`)
+    const valid = new Set(changeKeys(lineDiff(item.preview.oldText, item.preview.newText)))
+    if (excluded.some((key) => !valid.has(key))) {
+      throw new SyncError('conflict', `the reviewed diff for ${item.id} changed; review it again`)
+    }
+    const local = item.preview.oldText ?? ''
+    const remote = item.preview.newText
+    const text = reconstruct(item.preview.oldText, remote, new Set(excluded))
+    if (text === local) {
+      item.decision = 'keep-local'
+      item.relation = 'local-only'
+      const state = await this.state()
+      state.resolutions = upsertResolution(state.resolutions, {
+        id: item.id,
+        decision: 'keep-local',
+        hashBase: item.hashBase,
+        hashLocal: item.hashLocal,
+        hashRemote: item.hashRemote,
+      })
+      await writeState(this.paths.state, state)
+      this.cachedPlan = {
+        ...plan,
+        id: shortId(`${plan.remoteCommit ?? 'none'}:${Date.now()}:${Math.random()}`),
+        createdAt: new Date().toISOString(),
+        items: [...plan.items],
+      }
+      this.emit('plan', this.cachedPlan)
+      return this.cachedPlan
+    }
+    await this.applyRawPlan(plan, new Set([item.id]), { [item.id]: [...excluded] })
+    await this.recordRawBases(plan, new Map([[item.id, remote]]))
+    return this.finishApply(plan)
   }
 
   async doctor(): Promise<DoctorReport> {
@@ -672,7 +720,11 @@ export class SyncService {
           hashRemote,
           hashBase,
           conflicts: decided.relation === 'conflict'
-            ? merged.conflicts.map((conflict) => ({ path: [...conflict.path] }))
+            ? merged.conflicts.map((conflict) => ({
+              path: [...conflict.path],
+              localText: conflictValueText(conflict.local),
+              remoteText: conflictValueText(conflict.remote),
+            }))
             : undefined,
           preview: previewPair(
             item.namespace,
@@ -1229,6 +1281,14 @@ function protectedSettingsPaths(
     .map((prefix) => prefix.split('.').filter(Boolean))
     .filter((path) => path.length > 0)
   return [...secrets, ...localOnly]
+}
+
+function conflictValueText(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || value === null) {
+    return String(value)
+  }
+  return encodeYaml(value).trimEnd()
 }
 
 function applyStoredDecision(

@@ -95,7 +95,8 @@ async function dispatch(service: SyncService, method: string, path: string, body
     if (!isPlainRecord(body) || typeof body.id !== 'string') throw new SyncError('bad-request', 'resolve requires id')
     const decision = body.decision === 'take-remote' ? 'take-remote' : 'keep-local'
     const pathParts = Array.isArray(body.path) ? body.path.map(String) : undefined
-    return service.resolve(body.id, decision as ConflictDecision, pathParts)
+    const excluded = parseExcludedKeys(body.excluded)
+    return service.resolve(body.id, decision as ConflictDecision, pathParts, excluded)
   }
   if (method === 'POST' && path === '/doctor') return service.doctor()
   if (method === 'POST' && path === '/recover') return service.recover()
@@ -181,12 +182,21 @@ function parseExcluded(value: unknown): Record<string, string[]> | undefined {
   if (!isPlainRecord(value)) throw new SyncError('bad-request', 'excluded must be an object')
   const out: Record<string, string[]> = Object.create(null) as Record<string, string[]>
   for (const [id, keys] of Object.entries(value)) {
-    if (id === '' || !Array.isArray(keys) || keys.some((key) =>
-      typeof key !== 'string'
-      || (key !== EOF_NEWLINE_KEY && key !== WHOLE_FILE_KEY && !/^[+-]\d+$/.test(key)))) {
+    const parsed = parseExcludedKeys(keys)
+    if (id === '' || !parsed) {
       throw new SyncError('bad-request', 'excluded values must be change-key string arrays')
     }
-    out[id] = [...new Set(keys)]
+    out[id] = parsed
   }
   return out
+}
+
+function parseExcludedKeys(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.some((key) =>
+    typeof key !== 'string'
+    || (key !== EOF_NEWLINE_KEY && key !== WHOLE_FILE_KEY && !/^[+-]\d+$/.test(key)))) {
+    throw new SyncError('bad-request', 'excluded values must be change-key string arrays')
+  }
+  return [...new Set(value)]
 }

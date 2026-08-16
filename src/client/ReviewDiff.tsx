@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import './locales.ts'
 import { changeKeys, lineDiff } from '../shared/line-diff.ts'
@@ -11,6 +12,7 @@ export function ReviewDiff({
   excluded,
   editable,
   t,
+  hint,
   onExcludedChange,
 }: {
   path: string
@@ -19,6 +21,7 @@ export function ReviewDiff({
   excluded: readonly string[]
   editable: boolean
   t: TranslateNS<'settings.gitSync'>
+  hint?: string
   onExcludedChange?: (next: string[]) => void
 }): ReactNode {
   const lines = useMemo(() => lineDiff(oldText, newText), [oldText, newText])
@@ -40,11 +43,35 @@ export function ReviewDiff({
     <div className={css.reviewDiff}>
       <div className={css.reviewDiffToolbar}>
         <strong>{path}</strong>
-        <span className={css.reviewDiffSummary} role="status" aria-atomic="true">
-          {t('reviewSelected', { applied, total })}
-        </span>
+        <div className={css.reviewDiffToolbarMeta}>
+          <span className={css.reviewDiffSummary} role="status" aria-atomic="true">
+            {t('reviewSelected', { applied, total })}
+          </span>
+          {editable && keys.length > 0 && onExcludedChange && (
+            <div className={css.reviewDiffToolbarActions}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={applied === total}
+                onClick={() => onExcludedChange([])}
+              >
+                {t('selectAllChanges')}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={applied === 0}
+                onClick={() => onExcludedChange([...keys])}
+              >
+                {t('deselectAllChanges')}
+              </Button>
+            </div>
+          )}
+        </div>
       </div>
-      {editable && <p className={css.reviewDiffHint}>{t('reviewToggleHint')}</p>}
+      {editable && <p className={css.reviewDiffHint}>{hint ?? t('reviewToggleHint')}</p>}
       {fileOnlyChange && <p className={css.reviewDiffHint}>{t('reviewFileOnlyChange')}</p>}
       <div className={css.reviewDiffLines}>
         {lines.map((line, index) => {

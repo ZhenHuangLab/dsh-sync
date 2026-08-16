@@ -91,6 +91,10 @@ export interface SettingsPathOp {
 }
 export interface PlanItemConflict {
     path: string[];
+    /** Redacted YAML/scalar of the live value; omitted when the key is absent locally. */
+    localText?: string;
+    /** Redacted YAML/scalar of the remote value; omitted when the key is absent on Git. */
+    remoteText?: string;
 }
 export interface PlanItem {
     id: string;
